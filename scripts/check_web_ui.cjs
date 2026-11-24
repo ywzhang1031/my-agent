@@ -238,6 +238,28 @@ const { chromium } = require('playwright');
     assert.equal(requests.filter(r => r.method === 'turn.start').length, turnsBeforeCompact);
     assert.deepEqual(requests.filter(r => r.method === 'context.compact').map(r => r.params.focus), ['保留验证证据']);
     assert.equal(await page.evaluate(() => state.selectedSession.message_count), 6);
+    const summaryToggle = page.locator('#history-summary summary');
+    const summaryText = page.locator('#history-summary-text');
+    const openContext = async () => {
+      await prompt.fill('/context');
+      await prompt.press('Enter');
+      await page.locator('#inspector-close').waitFor();
+    };
+    assert(!requests.some(r => r.method === 'context.summary'));
+    for (const reload of [false, true]) {
+      if (reload) {
+        await page.reload();
+        await page.waitForFunction(() => state.selectedSession?.message_count === 6 && !elements.promptInput.disabled);
+      }
+      await openContext();
+      await summaryToggle.click();
+      await page.waitForFunction(() => elements.historySummaryText.textContent.includes('Offline fixture response'));
+      assert.match(await summaryText.innerText(), /覆盖最早的 6 条消息/);
+      await summaryToggle.click();
+      await page.locator('#inspector-close').click();
+    }
+    assert.equal(requests.filter(r => r.method === 'context.summary').length, 2);
+    assert.equal(requests.filter(r => r.method === 'context.compact').length, 1);
     await prompt.fill('/sandbox');
     await prompt.press('Enter');
     assert(await choices.isVisible());
@@ -256,6 +278,32 @@ const { chromium } = require('playwright');
     assert.match(await page.locator('#status-values').innerText(), /plan/);
     await page.locator('#inspector-close').click();
     assert.equal(requests.filter(r => r.method === 'turn.start').length, turnsBeforeCompact);
+    // Hold a real read until after switching to a draft. Its late reply must not leak into the draft.
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const holdSummary = async route => {
+      if (route.request().postDataJSON().method !== 'context.summary') return route.fallback();
+      const response = await route.fetch();
+      await gate;
+      await route.fulfill({ response });
+    };
+    await page.route('**/api/rpc', holdSummary);
+    const isSummaryRead = r => r.url().endsWith('/api/rpc') && r.postDataJSON().method === 'context.summary';
+    const started = page.waitForRequest(isSummaryRead);
+    await openContext();
+    await summaryToggle.click();
+    await started;
+    await page.locator('#inspector-close').click();
+    await prompt.fill('/new');
+    await prompt.press('Enter');
+    await openContext();
+    await summaryToggle.click();
+    const finished = page.waitForResponse(r => isSummaryRead(r.request()));
+    release();
+    await (await finished).finished();
+    await page.waitForFunction(() => elements.historySummaryText.textContent === '尚无历史压缩摘要');
+    assert.equal(await page.evaluate(() => selectedSessionID()), null);
+    await page.unroute('**/api/rpc', holdSummary);
     for (const override of [
       'delete window.__MY_AGENT__.supportedMethods;',
       "window.__MY_AGENT__.supportedMethods = ['context.inspect'];",
@@ -266,8 +314,13 @@ const { chromium } = require('playwright');
         await route.fulfill({ response, body: (await response.text()) + '\n' + override });
       });
       await page.reload();
-      await page.waitForFunction(() => selectedSessionID() && !elements.promptInput.disabled);
+      await page.waitForFunction(() => selectedSessionID() && !elements.promptInput.disabled && state.skillCatalog);
       const before = requests.length;
+      await openContext();
+      await summaryToggle.click();
+      await page.waitForFunction(() => elements.historySummaryText.textContent.includes('请重启服务'));
+      await page.locator('#inspector-close').click();
+      assert(!requests.slice(before).some(r => r.method === 'context.summary'));
       await prompt.fill('/co');
       const unavailable = menu.getByRole('option', { name: /\/compact/ });
       assert.equal(await unavailable.getAttribute('aria-disabled'), 'true');
@@ -286,7 +339,7 @@ const { chromium } = require('playwright');
       await page.unroute('**/bootstrap.js');
     }
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, realModelCalls: 0, checks: ['draft', 'double-send', 'title', 'reload', 'same-id-retry', 'verification', 'project-rules', 'skill-catalog', 'manual-skill', 'model-skill', 'skill-expiry', 'mobile', 'focused-compact', 'legacy-compact-guard', 'slash-status', 'slash-settings'], screenshots: out }));
+    console.log(JSON.stringify({ passed: true, realModelCalls: 0, checks: ['draft', 'double-send', 'title', 'reload', 'same-id-retry', 'verification', 'project-rules', 'skill-catalog', 'manual-skill', 'model-skill', 'skill-expiry', 'mobile', 'focused-compact', 'legacy-compact-guard', 'slash-status', 'slash-settings', 'persisted-compact-summary'], screenshots: out }));
   } catch (error) {
     if (page) console.error(await page.evaluate(() => ({ session: state.selectedSession, toast: elements.toast.textContent, activities: state.activities })));
     console.error(stderr);

@@ -159,6 +159,18 @@ class SessionStore:
             }
         return state
 
+    def read_context_summary(self, session_id: str) -> dict[str, str | int]:
+        # Project the committed handoff without deserializing the full transcript.
+        with self.database.transaction() as connection:
+            row = connection.execute(
+                "SELECT json_extract(data, '$.context_summary'), "
+                "json_extract(data, '$.summarized_message_count') FROM sessions WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+        if row is None:
+            raise FileNotFoundError(f"session not found: {session_id}")
+        return {"text": row[0] or "", "summarized_messages": row[1] or 0}
+
     def save(self, state: SessionState, *, touch_updated_at: bool = True) -> None:
         state.session_dir.mkdir(parents=True, exist_ok=True)
         updated_at = _now() if touch_updated_at else state.updated_at

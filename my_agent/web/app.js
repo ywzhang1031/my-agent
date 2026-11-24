@@ -67,6 +67,8 @@ const elements = {
   usageFill: document.querySelector("#usage-fill"),
   contextBreakdown: document.querySelector("#context-breakdown"),
   contextMeta: document.querySelector("#context-meta"),
+  historySummary: document.querySelector("#history-summary"),
+  historySummaryText: document.querySelector("#history-summary-text"),
   rulesView: document.querySelector("#rules-view"),
   skillsView: document.querySelector("#skills-view"),
   refreshSkills: document.querySelector("#refresh-skills"),
@@ -96,6 +98,7 @@ const state = {
   skillCatalog: null,
   selectedSkills: new Set(),
   verificationRequest: 0,
+  historySummaryRequest: 0,
   busySessions: new Set(),
   attentionSessions: new Set(),
   lastSequence: new Map(),
@@ -1267,6 +1270,35 @@ function resetContext() {
   renderContext({ breakdown: {} });
 }
 
+function closeHistorySummary() {
+  state.historySummaryRequest++;
+  elements.historySummary.open = false;
+  elements.historySummaryText.textContent = "";
+}
+
+async function refreshHistorySummary() {
+  const request = ++state.historySummaryRequest;
+  const sessionID = selectedSessionID();
+  const view = elements.historySummaryText;
+  if (!elements.historySummary.open) { view.textContent = ""; return; }
+  if (!sessionID) { view.textContent = "尚无历史压缩摘要"; return; }
+  if (!supportedMethods.has("context.summary")) {
+    view.textContent = "请重启服务并刷新页面，以查看已保存的摘要";
+    return;
+  }
+  view.textContent = "正在读取摘要…";
+  let text;
+  try {
+    const { summary } = await rpc("context.summary", { session_id: sessionID });
+    text = summary.text ? `覆盖最早的 ${summary.summarized_messages} 条消息\n\n${summary.text}` : "尚无历史压缩摘要";
+  } catch (error) {
+    text = "无法读取摘要：" + error.message;
+  }
+  if (request === state.historySummaryRequest && sessionID === selectedSessionID() && elements.historySummary.open) {
+    view.textContent = text;
+  }
+}
+
 function renderProjectRules(rules) {
   const labels = { loaded: "已加载", empty: "文件为空", missing: "未找到文件", error: "加载失败" };
   elements.rulesView.dataset.status = rules?.status || "not_recorded";
@@ -1608,6 +1640,7 @@ async function selectSession(sessionID) {
     }
     const result = await rpc("session.read", { session_id: sessionID });
     if (navigation !== state.navigationRevision) return;
+    closeHistorySummary();
     state.selectedSession = result.session;
     state.draftCreation = null;
     state.selectedSkills.clear();
@@ -1645,6 +1678,7 @@ function createSession() {
     return;
   }
   state.navigationRevision += 1;
+  closeHistorySummary();
   const model = state.models.find((item) => item.ref === elements.modelMenuTrigger.dataset.value) || state.models[0];
   const previous = state.selectedSession;
   state.selectedSession = {
@@ -1874,6 +1908,7 @@ async function startTurn(userInput) {
         sandbox_mode: draft.sandbox_mode,
       }};
       const result = await rpc("session.create", state.draftCreation.params, state.draftCreation.id);
+      closeHistorySummary();
       state.selectedSession = result.session;
       sessionID = result.session.session_id;
       state.draftCreation = null;
@@ -2230,6 +2265,7 @@ async function handleEvent(event) {
       break;
     case "context.compacted":
       addActivity(eventLabel(sessionID, "上下文已压缩"), payload.snapshot?.trigger === "manual" ? "手动压缩" : `step ${payload.step}`, "warning");
+      if (sessionID === selectedSessionID() && elements.historySummary.open) void refreshHistorySummary();
       break;
     case "model.started":
       addActivity(eventLabel(sessionID, "模型请求"), `step ${payload.step}`, "neutral");
@@ -2601,6 +2637,7 @@ function bindUI() {
   elements.clearPermissionGrants.addEventListener("click", clearPermissionGrants);
   elements.clearGoal.addEventListener("click", clearGoal);
   elements.refreshSkills.addEventListener("click", refreshSkills);
+  elements.historySummary.addEventListener("toggle", refreshHistorySummary);
   for (const button of elements.approvalPanel.querySelectorAll("[data-approval]")) {
     button.addEventListener("click", () => resolveApproval(button.dataset.approval));
   }

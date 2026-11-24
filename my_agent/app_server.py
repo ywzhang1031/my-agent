@@ -191,6 +191,7 @@ class AppServer:
             "sandbox.list": self._list_sandbox_profiles,
             "goal.read": self._read_goal,
             "context.inspect": self._inspect_context,
+            "context.summary": self._read_context_summary,
             "context.compact": self._compact_context,
             "turn.start": self._start_turn,
             "turn.retry": self._retry_turn,
@@ -478,6 +479,11 @@ class AppServer:
         session_id = self._session_id(params)
         self._require_active_session(session_id)
         return {"context": self.agent_service.inspect_context(session_id).to_dict()}
+
+    def _read_context_summary(self, params: dict[str, Any]) -> dict[str, Any]:
+        session_id = self._session_id(params)
+        self._require_active_session(session_id)
+        return {"summary": self.session_store.read_context_summary(session_id)}
 
     def _compact_context(self, params: dict[str, Any]) -> dict[str, Any]:
         self._check_params(params, required={"session_id"}, optional={"focus"})

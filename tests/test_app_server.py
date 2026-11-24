@@ -13,6 +13,7 @@ from my_agent.config import ConfiguredModel
 from my_agent.control import ApprovalGrant
 from my_agent.event_store import EventStore
 from my_agent.goals import GoalState, GoalStep
+from my_agent.messages import UserMessage
 from my_agent.modes import BUILD_MODE, COLLABORATION_MODES, get_mode
 from my_agent.permissions import PermissionPolicy
 from my_agent.rpc import (
@@ -267,6 +268,7 @@ class AppServerTests(unittest.TestCase):
         methods = self.app.supported_methods
         self.assertIn("context.compact", methods)
         self.assertIn("context.inspect", methods)
+        self.assertIn("context.summary", methods)
         self.assertEqual(methods, tuple(sorted(set(methods))))
         # Unknown parameters are rejected by the handler, not by method lookup.
         for method in methods:
@@ -373,6 +375,20 @@ class AppServerTests(unittest.TestCase):
         )
         self.assertEqual(response_from_dict(response_to_dict(success)), success)
         self.assertEqual(response_from_dict(response_to_dict(failure)), failure)
+
+    def test_context_summary_reads_only_the_selected_committed_handoff(self):
+        first, second = self.create_session(), self.create_session()
+        state = self.runtimes[first].session
+        state.messages.append(UserMessage(content="not included in the summary response"))
+        state.context_summary, state.summarized_message_count = "Keep the RPC contract", 1
+        self.store.save(state)
+        state.context_summary = "uncommitted"
+        self.assertEqual(self.rpc("context.summary", session_id=first).result,
+                         {"summary": {"text": "Keep the RPC contract", "summarized_messages": 1}})
+        self.assertEqual(self.rpc("context.summary", session_id=second).result,
+                         {"summary": {"text": "", "summarized_messages": 0}})
+        self.assertFalse(self.rpc("context.summary", session_id="unknown").ok)
+        self.assertEqual(self.store.load(first).revision, state.revision)
 
     def test_session_lifecycle_and_catalogs(self) -> None:
         session_id = self.create_session(
