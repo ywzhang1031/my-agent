@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import signal
+import sys
 import tempfile
+import threading
 from pathlib import Path
 
 from my_agent.agent_loop import AgentLoop
@@ -18,12 +20,28 @@ from my_agent.provider import ModelMetadata, ModelResponse, ScriptedProviderAdap
 from my_agent.runtime import AgentRuntime
 from my_agent.service import AgentService
 from my_agent.session import SessionStore
+from my_agent.summarization import INSTRUCTIONS
 from my_agent.trace import TraceRecorder
 from my_agent.web_server import LocalWebServer
 from my_agent.workspace import Workspace
 
 
 def main():
+    release = threading.Event()
+    if "--gate-compaction" in sys.argv:
+        def read_release():
+            if sys.stdin.readline().strip() == "release":
+                release.set()
+        threading.Thread(target=read_release, daemon=True).start()
+    else:
+        release.set()
+
+    class FixtureAdapter(ScriptedProviderAdapter):
+        def stream_once(self, request, cancel_event=None):
+            if request.system_prompt.startswith(INSTRUCTIONS) and not release.wait(30):
+                raise TimeoutError("test did not release manual compaction")
+            return super().stream_once(request, cancel_event=cancel_event)
+
     def stop(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, stop)
@@ -51,7 +69,7 @@ def main():
             if state.title == "Auto-select fixture skill":
                 replies.insert(0, ModelResponse.from_parts(tool_calls=[ToolCall("fixture-skill", "load_skill", {"name": "fixture-review"})],
                     stop_reason=StopReason.TOOL_CALLS, metadata=ModelMetadata(provider_id="scripted", model_id="scripted-model")))
-            loop = AgentLoop(workspace=Workspace(root), model=ModelInvoker(ScriptedProviderAdapter(replies)),
+            loop = AgentLoop(workspace=Workspace(root), model=ModelInvoker(FixtureAdapter(replies)),
                              tools=build_tool_registry(mode), permissions=PermissionPolicy(),
                              trace=TraceRecorder(state.trace_path), mode=mode)
             return AgentRuntime(loop, state, interactive_approvals=False)

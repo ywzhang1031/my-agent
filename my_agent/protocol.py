@@ -45,6 +45,7 @@ class EventType(str, Enum):
     TURN_STARTED = "turn.started"
     TURN_RESUMED = "turn.resumed"
     CONTEXT_COMPACTED = "context.compacted"
+    MANUAL_COMPACTION_STATUS = "context.manual_compaction_status"
     MODEL_STARTED = "model.started"
     PROVIDER_RETRY = "provider.retry"
     ITEM_STARTED = "item.started"
@@ -215,6 +216,12 @@ class ContextCompactedEvent(AgentEvent):
     step: int
     snapshot: dict[str, Any]
     event_type: ClassVar[EventType] = EventType.CONTEXT_COMPACTED
+
+
+@dataclass(frozen=True, kw_only=True)
+class ManualCompactionStatusEvent(AgentEvent):
+    active: bool
+    event_type: ClassVar[EventType] = EventType.MANUAL_COMPACTION_STATUS
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -406,6 +413,7 @@ AgentEventType: TypeAlias = (
     | TurnStartedEvent
     | TurnResumedEvent
     | ContextCompactedEvent
+    | ManualCompactionStatusEvent
     | ModelStartedEvent
     | ItemStartedEvent
     | ItemDeltaEvent
@@ -459,6 +467,7 @@ _EVENT_TYPES = {
         TurnStartedEvent,
         TurnResumedEvent,
         ContextCompactedEvent,
+        ManualCompactionStatusEvent,
         ModelStartedEvent,
         ItemStartedEvent,
         ItemDeltaEvent,

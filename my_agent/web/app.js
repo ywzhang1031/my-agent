@@ -33,6 +33,7 @@ const elements = {
   permissionMenuValue: document.querySelector("#permission-menu-value"),
   permissionMenu: document.querySelector("#permission-menu"),
   composer: document.querySelector("#composer"),
+  manualCompactionStatus: document.querySelector("#manual-compaction-status"),
   promptInput: document.querySelector("#prompt-input"),
   commandMenu: document.querySelector("#command-menu"),
   commandChoices: document.querySelector("#command-choices"),
@@ -100,6 +101,7 @@ const state = {
   verificationRequest: 0,
   historySummaryRequest: 0,
   busySessions: new Set(),
+  manualCompactions: new Map(),
   attentionSessions: new Set(),
   lastSequence: new Map(),
   liveItems: new Map(),
@@ -404,7 +406,10 @@ function renderSessionList() {
 
     const indicator = document.createElement("span");
     indicator.className = "session-indicator";
-    if (state.busySessions.has(session.session_id)) {
+    if (isCompacting(session.session_id)) {
+      indicator.dataset.state = "busy";
+      indicator.title = "正在压缩历史";
+    } else if (state.busySessions.has(session.session_id)) {
       indicator.dataset.state = "busy";
       indicator.title = "运行中";
     } else if (state.attentionSessions.has(session.session_id)) {
@@ -702,7 +707,8 @@ function bindChoiceKeys(menu, cancel) {
 function updateControls() {
   const session = state.selectedSession;
   const sessionID = selectedSessionID();
-  const busy = state.sending || (sessionID ? state.busySessions.has(sessionID) : false);
+  const compacting = isCompacting(sessionID);
+  const busy = state.sending || compacting || state.busySessions.has(sessionID);
   const pending = Boolean(session?.pending_turn_id);
   const storageFailure = session?.persistence_error;
   const credentialNeeded = Boolean(
@@ -712,7 +718,8 @@ function updateControls() {
 
   elements.sessionTitleText.textContent = session ? sessionDisplayName(session) : "未选择会话";
   elements.sessionTitle.title = session ? `重命名“${sessionDisplayName(session)}”` : "重命名会话";
-  elements.sessionTitle.disabled = !enabled || state.sending;
+  elements.manualCompactionStatus.hidden = !compacting;
+  elements.sessionTitle.disabled = !enabled || state.sending || compacting;
   elements.newSession.disabled = state.sending;
   elements.promptInput.disabled = !enabled || busy || pending;
   if (elements.promptInput.disabled) closeCommandMenu();
@@ -720,7 +727,7 @@ function updateControls() {
     checkbox.disabled = !enabled || busy || pending || checkbox.dataset.manual === "false";
   }
   elements.sendPrompt.disabled = !enabled || busy || pending;
-  elements.stopTurn.hidden = !sessionID || !state.busySessions.has(sessionID);
+  elements.stopTurn.hidden = compacting || !sessionID || !state.busySessions.has(sessionID);
   elements.modelMenuTrigger.disabled = !enabled || busy || pending;
   elements.permissionMenuTrigger.disabled = !enabled || busy || pending;
   elements.sandboxMenuTrigger.disabled = busy || pending || !state.sandboxProfiles.length;
@@ -822,7 +829,7 @@ function updateControls() {
   elements.credentialSave.disabled = state.credentialSaving;
   elements.credentialAbort.disabled = state.credentialSaving;
   renderGoal();
-  const status = storageFailure ? "存储故障" : busy ? "运行中" : pending ? "等待处理" : sessionID ? "空闲" : "草稿";
+  const status = storageFailure ? "存储故障" : compacting ? "正在压缩历史" : busy ? "运行中" : pending ? "等待处理" : sessionID ? "空闲" : "草稿";
   const rows = [
     ["会话", session ? sessionDisplayName(session) : "未选择"],
     ["状态", session ? status : "未选择"],
@@ -1106,10 +1113,29 @@ function renderMessages(messages) {
   scrollConversation();
 }
 
+function isCompacting(sessionID) {
+  return state.manualCompactions.get(sessionID)?.active === true;
+}
+
+function applyManualCompaction(sessionID, active, sequence) {
+  // A session.read response can arrive after a newer live event.
+  if (sequence < (state.manualCompactions.get(sessionID)?.sequence || 0)) return;
+  state.manualCompactions.set(sessionID, { active: active === true, sequence });
+}
+
+async function reconcileManualCompaction() {
+  const { projection } = await rpc("session.read", { session_id: selectedSessionID() });
+  applyManualCompaction(projection.session_id, projection.manual_compacting, projection.latest_sequence);
+  updateControls();
+  renderSessionList();
+}
+
 function loadProjection(projection) {
   if (!projection?.session_id) return;
   const sessionID = projection.session_id;
-  state.lastSequence.set(sessionID, Number(projection.latest_sequence || 0));
+  const sequence = Number(projection.latest_sequence || 0);
+  applyManualCompaction(sessionID, projection.manual_compacting, sequence);
+  state.lastSequence.set(sessionID, Math.max(sequence, state.lastSequence.get(sessionID) || 0));
   const turns = projection.turns || [];
   const activeTurn = [...turns]
     .reverse()
@@ -1851,7 +1877,7 @@ function visiblePlanContent(raw) {
 
 async function startTurn(userInput) {
   let sessionID = selectedSessionID();
-  if (!state.selectedSession || state.sending || state.busySessions.has(sessionID) || state.selectedSession.pending_turn_id || !userInput.trim()) return;
+  if (!state.selectedSession || state.sending || isCompacting(sessionID) || state.busySessions.has(sessionID) || state.selectedSession.pending_turn_id || !userInput.trim()) return;
   const text = userInput.trim();
   const token = text.split(/\s/u, 1)[0].toLowerCase();
   const command = composerCommands.find(item => item.name === token);
@@ -2266,6 +2292,10 @@ async function handleEvent(event) {
     case "context.compacted":
       addActivity(eventLabel(sessionID, "上下文已压缩"), payload.snapshot?.trigger === "manual" ? "手动压缩" : `step ${payload.step}`, "warning");
       if (sessionID === selectedSessionID() && elements.historySummary.open) void refreshHistorySummary();
+      if (sessionID === selectedSessionID() && payload.snapshot?.trigger === "manual") await refreshContext();
+      break;
+    case "context.manual_compaction_status":
+      applyManualCompaction(sessionID, payload.active, event.sequence);
       break;
     case "model.started":
       addActivity(eventLabel(sessionID, "模型请求"), `step ${payload.step}`, "neutral");
@@ -2461,6 +2491,8 @@ async function pollEvents() {
   while (!state.stopped) {
     try {
       if (!state.subscriptionID) await subscribeEvents({ replay: true });
+      // Live compaction events are not replayed: reconcile a lost response without touching the draft.
+      if (failures && selectedSessionID()) await reconcileManualCompaction();
       const query = new URLSearchParams({
         timeout: "20",
         subscription_id: state.subscriptionID,
@@ -2478,7 +2510,8 @@ async function pollEvents() {
       if (response.status === 410) {
         state.subscriptionID = "";
         await subscribeEvents({ replay: true });
-        if (selectedSessionID()) await selectSession(selectedSessionID());
+        if (state.sending && selectedSessionID()) await reconcileManualCompaction();
+        else if (selectedSessionID()) await selectSession(selectedSessionID());
         continue;
       }
       if (!response.ok) throw new Error(`HTTP ${response.status}`);

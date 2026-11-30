@@ -1,7 +1,9 @@
 import json
 import io
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -90,6 +92,39 @@ class ModelCompactionTests(unittest.TestCase):
         self.assertIn(saved.context_summary, normal.messages[0].content)
         self.assertEqual(normal.messages[-1].content, "Continue")
 
+    def test_manual_compaction_is_live_session_state_not_a_turn(self):
+        self.runtime([reply("Keep the decision.")])
+        sid = self.state.session_id
+        sub, _ = self.service.subscribe_events(session_ids=[sid])
+        entered, release = threading.Event(), threading.Event()
+        stream = self.adapter.stream_once
+
+        def slow(request, cancel_event=None):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return stream(request, cancel_event)
+
+        with patch.object(self.adapter, "stream_once", side_effect=slow), ThreadPoolExecutor(1) as pool:
+            compact = pool.submit(self.service.compact_context, sid)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(self.service.projection(sid)["manual_compacting"])
+                self.assertTrue(self.service.next_event(sub, timeout=1).active)
+                self.assertEqual(self.store.read_context_summary(sid)["text"], "")
+                self.assertEqual(self.events.replay(sid), [])
+                with self.assertRaisesRegex(RuntimeError, "compacting"):
+                    self.service.dispatch(StartTurnCommand(session_id=sid, user_input="not admitted"))
+                with self.assertRaises(RuntimeError):
+                    self.service.compact_context(sid)
+            finally:
+                release.set()
+            compact.result(timeout=5)
+        self.assertIsInstance(self.service.next_event(sub, timeout=1), ContextCompactedEvent)
+        self.assertFalse(self.service.next_event(sub, timeout=1).active)
+        self.assertFalse(self.service.projection(sid)["manual_compacting"])
+        self.assertEqual(len(self.adapter.requests), 1)
+        self.assertEqual(self.state.turn_counter, 0)
+
     def test_cli_dispatches_focused_compact_without_sending_a_turn(self):
         adapter = ScriptedProviderAdapter([reply("Retain RPC semantics.")])
         loop = AgentLoop(Workspace(self.root), ModelInvoker(adapter), ToolRegistry([]),
@@ -99,9 +134,13 @@ class ModelCompactionTests(unittest.TestCase):
         with (patch("my_agent.cli._build_runtime", return_value=(loop, loop.tools)),
               patch("my_agent.cli._export_session_artifacts"),
               patch("my_agent.cli.LineEditor") as editor, redirect_stdout(output)):
-            editor.return_value.__enter__.return_value.read.side_effect = ["/compact Keep the RPC decision", "/exit"]
+            console = editor.return_value.__enter__.return_value
+            console.read.side_effect = ["/compact Keep the RPC decision", "/compact", "/mode", "/exit"]
+            console.select.return_value = "plan"
             self.assertEqual(_chat(args, self.store, self.state), 0)
         self.assertIn("Context: ~", output.getvalue())
+        self.assertIn("No eligible finished history", output.getvalue())
+        self.assertIn("mode: plan", output.getvalue())
         self.assertEqual(len(adapter.requests), 1)
         self.assertEqual(json.loads(adapter.requests[0].messages[0].content)["focus"], "Keep the RPC decision")
         self.assertEqual(self.state.messages, self.source)
@@ -131,6 +170,7 @@ class ModelCompactionTests(unittest.TestCase):
         for reason in ("invalid handoff", "invalid handoff", "invalid handoff", "would not reduce"):
             with self.assertRaisesRegex(ContextWindowError, reason):
                 self.service.compact_context(self.state.session_id)
+            self.assertFalse(self.service.projection(self.state.session_id)["manual_compacting"])
             self.assertEqual((self.state.context_summary, self.state.summarized_message_count), ("", 0))
             self.assertEqual(self.store.load(self.state.session_id).messages, self.source)
         self.assertEqual(self.events.replay(self.state.session_id), [])
@@ -140,6 +180,7 @@ class ModelCompactionTests(unittest.TestCase):
         revision = self.state.revision
         with patch.object(self.events, "append", side_effect=OSError("cannot persist")), self.assertRaises(OSError):
             self.service.compact_context(self.state.session_id)
+        self.assertFalse(self.service.projection(self.state.session_id)["manual_compacting"])
         for state in (self.state, self.store.load(self.state.session_id)):
             self.assertEqual((state.revision, state.context_summary, state.summarized_message_count), (revision, "", 0))
         self.assertEqual(self.events.replay(self.state.session_id), [])

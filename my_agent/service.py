@@ -26,6 +26,7 @@ from .protocol import (
     ClearGoalCommand,
     ClearPermissionGrantsCommand,
     ContextCompactedEvent,
+    ManualCompactionStatusEvent,
     ExecutePlanCommand,
     GoalClearedEvent,
     GoalUpdatedEvent,
@@ -367,8 +368,14 @@ class AgentService:
                 raise RuntimeError("session unavailable; reopen it before compacting")
             if handle.forwarding or state.pending_turn or handle.compact_cancel:
                 raise RuntimeError("finish or recover the pending operation before manual compaction")
-            cancel = handle.compact_cancel = threading.Event()
             trial = replace(state)
+            # Reserve start, possible commit, and finish so failure cleanup needs no storage write.
+            last = handle.sequence + 3
+            if self._event_store and last > handle.reserved_through:
+                handle.reserved_through = self._event_store.reserve_sequences(session_id, last)
+            self._publish(handle, ManualCompactionStatusEvent, AgentState.IDLE,
+                          turn_id=None, durable=False, active=True)
+            cancel = handle.compact_cancel = threading.Event()
         try:
             # Never hold a SQLite write transaction during model I/O.
             snapshot = handle.runtime.loop.prepare_context(trial, manual_focus=focus, cancel_event=cancel)
@@ -390,6 +397,8 @@ class AgentService:
         finally:
             with handle.operation_lock:
                 handle.compact_cancel = None
+                self._publish(handle, ManualCompactionStatusEvent, AgentState.IDLE,
+                              turn_id=None, durable=False, active=False)
 
     def permission_grants(self, session_id: str) -> tuple[ApprovalGrant, ...]:
         return self._handle(session_id).runtime.permission_grants()

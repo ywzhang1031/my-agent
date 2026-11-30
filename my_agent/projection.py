@@ -9,6 +9,7 @@ from .protocol import (
     ItemDeltaEvent,
     ItemFailedEvent,
     ItemStartedEvent,
+    ManualCompactionStatusEvent,
     TurnAbortedEvent,
     TurnCompletedEvent,
     TurnContinuationRequiredEvent,
@@ -67,6 +68,7 @@ class SessionProjection:
         self.session_id = session_id
         self.turns: dict[str, TurnProjection] = {}
         self.latest_sequence = 0
+        self.manual_compacting = False
 
     def apply(self, event: AgentEventType) -> None:
         if event.session_id != self.session_id:
@@ -79,6 +81,9 @@ class SessionProjection:
                 f"{self.latest_sequence}"
             )
         self.latest_sequence = event.sequence
+        if isinstance(event, ManualCompactionStatusEvent):
+            self.manual_compacting = event.active
+            return
 
         if isinstance(event, TurnStartedEvent):
             self.turns[event.turn_id] = TurnProjection(
@@ -136,6 +141,7 @@ class SessionProjection:
         return {
             "session_id": self.session_id,
             "latest_sequence": self.latest_sequence,
+            "manual_compacting": self.manual_compacting,
             "turns": [turn.to_dict() for turn in self.turns.values()],
         }
 

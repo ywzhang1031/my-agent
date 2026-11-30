@@ -1028,6 +1028,12 @@ textarea:disabled {
   box-shadow: 0 0 0 2px rgb(46 117 182 / 12%);
 }
 
+#manual-compaction-status {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  font-size: 13px;
+}
+
 .command-menu {
   position: absolute;
   z-index: 15;

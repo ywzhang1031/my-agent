@@ -28,6 +28,7 @@ from .protocol import (
     ClearGoalCommand,
     ClearPermissionGrantsCommand,
     ContextCompactedEvent,
+    ManualCompactionStatusEvent,
     ExecutePlanCommand,
     GoalClearedEvent,
     InterruptTurnCommand,
@@ -908,9 +909,6 @@ def _chat(args: argparse.Namespace, store: SessionStore, state: SessionState) ->
                     try:
                         snapshot = service.compact_context(state.session_id, focus)
                         if snapshot.compacted_messages:
-                            event = service.next_event(timeout=1)
-                            if not isinstance(event, ContextCompactedEvent):
-                                raise RuntimeError(f"expected context.compacted, got {event.event_type.value}")
                             print(f"Context: ~{snapshot.estimated_tokens_before_compaction} -> ~{snapshot.estimated_tokens} tokens")
                         else:
                             print("No eligible finished history to compact.")
@@ -918,6 +916,15 @@ def _chat(args: argparse.Namespace, store: SessionStore, state: SessionState) ->
                         print(f"Compaction failed: {exc}")
                     except KeyboardInterrupt:
                         print("Compaction interrupted.")
+                    finally:
+                        # This synchronous CLI owns the session; consume the notifications for this operation.
+                        while True:
+                            try:
+                                event = service.next_event(timeout=0)
+                            except Empty:
+                                break
+                            if not isinstance(event, (ManualCompactionStatusEvent, ContextCompactedEvent)):
+                                raise RuntimeError(f"unexpected event during manual compaction: {event.event_type.value}")
                     continue
                 if user_input in {"/retry", "/recover"}:
                     if state.pending_turn is None:

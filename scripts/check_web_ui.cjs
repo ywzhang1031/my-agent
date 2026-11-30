@@ -7,8 +7,8 @@ const { chromium } = require('playwright');
 
 (async () => {
   const root = path.resolve(__dirname, '..');
-  const child = spawn(path.join(root, '.venv/bin/python'), ['tests/web_fixture.py'], {
-    cwd: root, env: { ...process.env, PYTHONPATH: root }, stdio: ['ignore', 'pipe', 'pipe'],
+  const child = spawn(path.join(root, '.venv/bin/python'), ['tests/web_fixture.py', '--gate-compaction'], {
+    cwd: root, env: { ...process.env, PYTHONPATH: root }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   let browser;
   let page;
@@ -21,7 +21,8 @@ const { chromium } = require('playwright');
       child.once('exit', code => { clearTimeout(timer); reject(new Error(`Fixture exited ${code}: ${stderr}`)); });
     });
     browser = await chromium.launch({ channel: 'chrome', headless: true });
-    page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, reducedMotion: 'reduce' });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, reducedMotion: 'reduce' });
+    page = await context.newPage();
     const errors = [];
     const requests = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -232,8 +233,45 @@ const { chromium } = require('playwright');
     await menu.getByRole('option', { name: /\/compact/ }).click();
     assert.equal(await prompt.inputValue(), '/compact ');
     assert(!requests.some(r => r.method === 'context.compact'));
+    const peer = await context.newPage();
+    const peerCalls = [];
+    peer.on('pageerror', error => errors.push(error.message));
+    peer.on('request', r => { if (r.url().endsWith('/api/rpc')) peerCalls.push(r.postDataJSON().method); });
+    const sid = await page.evaluate(() => selectedSessionID());
+    await peer.goto(url);
+    await peer.waitForFunction(id => selectedSessionID() === id && !elements.promptInput.disabled, sid);
+    await prompt.focus();
     await page.keyboard.insertText('保留验证证据');
     await page.locator('#send-prompt').click();
+    let droppedFinish = false;
+    try {
+      await page.locator('#manual-compaction-status').waitFor();
+      await peer.locator('#manual-compaction-status').waitFor();
+      await peer.route('**/api/events?*', async route => {
+        if (droppedFinish) return route.continue();
+        const response = await route.fetch();
+        const event = response.status() === 200 ? await response.json() : null;
+        if (event?.type === 'context.manual_compaction_status' && event.payload.active === false) {
+          droppedFinish = true;
+          return route.abort('failed');
+        }
+        return route.fulfill({ response });
+      });
+      await peer.reload();
+      await peer.locator('#manual-compaction-status').waitFor();
+      assert(await peer.locator('#send-prompt').isDisabled());
+      assert(!(await peer.locator('#stop-turn').isVisible()));
+      assert.match(await peer.locator('#status-values').textContent(), /正在压缩历史/);
+      await peer.evaluate(async () => { await startTurn('/compact'); await startTurn('not sent'); });
+      assert(!peerCalls.some(method => ['context.compact', 'turn.start'].includes(method)));
+      assert.equal(await peer.evaluate(async () => (await rpc('context.summary', {session_id:selectedSessionID()})).summary.text), '');
+    } finally {
+      child.stdin.end('release\n');
+    }
+    await peer.waitForFunction(() => elements.manualCompactionStatus.hidden && !elements.promptInput.disabled);
+    assert(droppedFinish);
+    assert.match(await peer.evaluate(async () => (await rpc('context.summary', {session_id:selectedSessionID()})).summary.text), /Offline fixture response/);
+    await peer.close();
     await page.waitForFunction(() => !state.sending && elements.toast.textContent.includes('已压缩'));
     assert.equal(requests.filter(r => r.method === 'turn.start').length, turnsBeforeCompact);
     assert.deepEqual(requests.filter(r => r.method === 'context.compact').map(r => r.params.focus), ['保留验证证据']);
@@ -339,7 +377,7 @@ const { chromium } = require('playwright');
       await page.unroute('**/bootstrap.js');
     }
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, realModelCalls: 0, checks: ['draft', 'double-send', 'title', 'reload', 'same-id-retry', 'verification', 'project-rules', 'skill-catalog', 'manual-skill', 'model-skill', 'skill-expiry', 'mobile', 'focused-compact', 'legacy-compact-guard', 'slash-status', 'slash-settings', 'persisted-compact-summary'], screenshots: out }));
+    console.log(JSON.stringify({ passed: true, realModelCalls: 0, checks: ['draft', 'double-send', 'title', 'reload', 'same-id-retry', 'verification', 'project-rules', 'skill-catalog', 'manual-skill', 'model-skill', 'skill-expiry', 'mobile', 'focused-compact', 'legacy-compact-guard', 'slash-status', 'slash-settings', 'persisted-compact-summary', 'cross-tab-compaction'], screenshots: out }));
   } catch (error) {
     if (page) console.error(await page.evaluate(() => ({ session: state.selectedSession, toast: elements.toast.textContent, activities: state.activities })));
     console.error(stderr);
