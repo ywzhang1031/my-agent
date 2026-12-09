@@ -34,6 +34,8 @@ const elements = {
   permissionMenu: document.querySelector("#permission-menu"),
   composer: document.querySelector("#composer"),
   manualCompactionStatus: document.querySelector("#manual-compaction-status"),
+  manualCompactionLabel: document.querySelector("#manual-compaction-label"),
+  cancelCompaction: document.querySelector("#cancel-compaction"),
   promptInput: document.querySelector("#prompt-input"),
   commandMenu: document.querySelector("#command-menu"),
   commandChoices: document.querySelector("#command-choices"),
@@ -102,6 +104,7 @@ const state = {
   historySummaryRequest: 0,
   busySessions: new Set(),
   manualCompactions: new Map(),
+  pendingCompactionCancels: new Set(),
   attentionSessions: new Set(),
   lastSequence: new Map(),
   liveItems: new Map(),
@@ -719,6 +722,12 @@ function updateControls() {
   elements.sessionTitleText.textContent = session ? sessionDisplayName(session) : "未选择会话";
   elements.sessionTitle.title = session ? `重命名“${sessionDisplayName(session)}”` : "重命名会话";
   elements.manualCompactionStatus.hidden = !compacting;
+  const operation = state.manualCompactions.get(sessionID)?.operation;
+  const cancelling = operation?.cancel_requested || state.pendingCompactionCancels.has(operation?.operation_id);
+  const compactLabel = cancelling ? "正在取消压缩" : "正在压缩历史";
+  elements.manualCompactionLabel.textContent = compacting ? compactLabel + "…" : "";
+  elements.cancelCompaction.hidden = !compacting || !operation?.operation_id || !supportedMethods.has("context.compact.cancel");
+  elements.cancelCompaction.disabled = Boolean(cancelling);
   elements.sessionTitle.disabled = !enabled || state.sending || compacting;
   elements.newSession.disabled = state.sending;
   elements.promptInput.disabled = !enabled || busy || pending;
@@ -829,7 +838,7 @@ function updateControls() {
   elements.credentialSave.disabled = state.credentialSaving;
   elements.credentialAbort.disabled = state.credentialSaving;
   renderGoal();
-  const status = storageFailure ? "存储故障" : compacting ? "正在压缩历史" : busy ? "运行中" : pending ? "等待处理" : sessionID ? "空闲" : "草稿";
+  const status = storageFailure ? "存储故障" : compacting ? compactLabel : busy ? "运行中" : pending ? "等待处理" : sessionID ? "空闲" : "草稿";
   const rows = [
     ["会话", session ? sessionDisplayName(session) : "未选择"],
     ["状态", session ? status : "未选择"],
@@ -1117,15 +1126,15 @@ function isCompacting(sessionID) {
   return state.manualCompactions.get(sessionID)?.active === true;
 }
 
-function applyManualCompaction(sessionID, active, sequence) {
+function applyManualCompaction(sessionID, active, sequence, operation) {
   // A session.read response can arrive after a newer live event.
   if (sequence < (state.manualCompactions.get(sessionID)?.sequence || 0)) return;
-  state.manualCompactions.set(sessionID, { active: active === true, sequence });
+  state.manualCompactions.set(sessionID, { active: active === true, sequence, operation: active ? operation : null });
 }
 
 async function reconcileManualCompaction() {
   const { projection } = await rpc("session.read", { session_id: selectedSessionID() });
-  applyManualCompaction(projection.session_id, projection.manual_compacting, projection.latest_sequence);
+  applyManualCompaction(projection.session_id, projection.manual_compacting, projection.latest_sequence, projection.manual_compaction);
   updateControls();
   renderSessionList();
 }
@@ -1134,7 +1143,7 @@ function loadProjection(projection) {
   if (!projection?.session_id) return;
   const sessionID = projection.session_id;
   const sequence = Number(projection.latest_sequence || 0);
-  applyManualCompaction(sessionID, projection.manual_compacting, sequence);
+  applyManualCompaction(sessionID, projection.manual_compacting, sequence, projection.manual_compaction);
   state.lastSequence.set(sessionID, Math.max(sequence, state.lastSequence.get(sessionID) || 0));
   const turns = projection.turns || [];
   const activeTurn = [...turns]
@@ -1956,6 +1965,10 @@ async function startTurn(userInput) {
     if (state.skillCatalog) renderSkills(state.skillCatalog);
   } catch (error) {
     if (compact) {
+      if (error.code === "compaction_cancelled") {
+        showToast("本次压缩已取消，原上下文未变");
+        return;
+      }
       addActivity(eventLabel(sessionID, "上下文压缩失败"), error.message, "danger");
       showToast(`压缩失败：${error.message}`);
       return;
@@ -2180,6 +2193,25 @@ async function abortTurn() {
   }
 }
 
+async function cancelManualCompaction() {
+  const sessionID = selectedSessionID();
+  const op = state.manualCompactions.get(sessionID)?.operation;
+  const id = op?.operation_id;
+  if (!id || op.cancel_requested || state.pendingCompactionCancels.has(id) || !supportedMethods.has("context.compact.cancel")) return;
+  state.pendingCompactionCancels.add(id);
+  updateControls();
+  try {
+    await rpc("context.compact.cancel", { session_id: sessionID, operation_id: id });
+    // Acknowledgement is not completion; read the live state, including if the ID already expired.
+    if (selectedSessionID() === sessionID) await reconcileManualCompaction();
+  } catch (error) {
+    if (selectedSessionID() === sessionID) showToast(`取消请求失败：${error.message}`);
+  } finally {
+    state.pendingCompactionCancels.delete(id);
+    updateControls();
+  }
+}
+
 async function interruptTurn() {
   const sessionID = selectedSessionID();
   if (!sessionID) return;
@@ -2295,7 +2327,10 @@ async function handleEvent(event) {
       if (sessionID === selectedSessionID() && payload.snapshot?.trigger === "manual") await refreshContext();
       break;
     case "context.manual_compaction_status":
-      applyManualCompaction(sessionID, payload.active, event.sequence);
+      applyManualCompaction(sessionID, payload.active, event.sequence, payload);
+      if (!payload.active && payload.cancel_requested) {
+        addActivity(eventLabel(sessionID, "本次历史压缩已取消"), "", "neutral");
+      }
       break;
     case "model.started":
       addActivity(eventLabel(sessionID, "模型请求"), `step ${payload.step}`, "neutral");
@@ -2656,6 +2691,7 @@ function bindUI() {
   elements.sessionList.addEventListener("scroll", closeSessionMenu);
   window.addEventListener("resize", closeSessionMenu);
   elements.stopTurn.addEventListener("click", interruptTurn);
+  elements.cancelCompaction.addEventListener("click", cancelManualCompaction);
   elements.executePlan.addEventListener("click", executePlan);
   elements.revisePlan.addEventListener("click", revisePlan);
   elements.retryTurn.addEventListener("click", retryTurn);

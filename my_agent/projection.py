@@ -68,7 +68,7 @@ class SessionProjection:
         self.session_id = session_id
         self.turns: dict[str, TurnProjection] = {}
         self.latest_sequence = 0
-        self.manual_compacting = False
+        self.manual_compaction: dict[str, Any] | None = None
 
     def apply(self, event: AgentEventType) -> None:
         if event.session_id != self.session_id:
@@ -82,7 +82,10 @@ class SessionProjection:
             )
         self.latest_sequence = event.sequence
         if isinstance(event, ManualCompactionStatusEvent):
-            self.manual_compacting = event.active
+            self.manual_compaction = (
+                {"operation_id": event.operation_id, "cancel_requested": event.cancel_requested}
+                if event.active else None
+            )
             return
 
         if isinstance(event, TurnStartedEvent):
@@ -141,7 +144,8 @@ class SessionProjection:
         return {
             "session_id": self.session_id,
             "latest_sequence": self.latest_sequence,
-            "manual_compacting": self.manual_compacting,
+            "manual_compacting": self.manual_compaction is not None,
+            "manual_compaction": dict(self.manual_compaction) if self.manual_compaction else None,
             "turns": [turn.to_dict() for turn in self.turns.values()],
         }
 

@@ -240,6 +240,34 @@ const { chromium } = require('playwright');
     const sid = await page.evaluate(() => selectedSessionID());
     await peer.goto(url);
     await peer.waitForFunction(id => selectedSessionID() === id && !elements.promptInput.disabled, sid);
+    await prompt.fill('/compact 取消样例');
+    await page.locator('#send-prompt').click();
+    const cancel = peer.getByRole('button', { name: '取消本次压缩' });
+    await cancel.waitFor();
+    await peer.reload();
+    await cancel.waitFor();
+    await peer.locator('#composer').screenshot({ path: path.join(out, 'compaction-before-cancel.png') });
+    const cancelRequest = peer.waitForRequest(r => r.url().endsWith('/api/rpc') && r.postDataJSON().method === 'context.compact.cancel');
+    await cancel.click();
+    const old = (await cancelRequest).postDataJSON().params;
+    assert.equal(old.session_id, sid);
+    assert(old.operation_id);
+    try {
+      await page.waitForFunction(() => elements.manualCompactionLabel.textContent.includes('正在取消'));
+      await peer.reload();
+      await peer.waitForFunction(() => elements.manualCompactionLabel.textContent.includes('正在取消'));
+      assert(await cancel.isDisabled());
+      assert(await page.locator('#send-prompt').isDisabled());
+      assert(await peer.locator('#send-prompt').isDisabled());
+      await peer.locator('#composer').screenshot({ path: path.join(out, 'compaction-cancelling.png') });
+    } finally {
+      child.stdin.write('release\n');
+    }
+    await page.waitForFunction(() => !state.sending && elements.toast.textContent.includes('本次压缩已取消'));
+    await peer.waitForFunction(() => elements.manualCompactionStatus.hidden && !elements.promptInput.disabled);
+    assert.equal(await peer.evaluate(async () => (await rpc('context.summary', {session_id:selectedSessionID()})).summary.text), '');
+    assert(!peerCalls.includes('turn.interrupt'));
+    await prompt.fill('/compact ');
     await prompt.focus();
     await page.keyboard.insertText('保留验证证据');
     await page.locator('#send-prompt').click();
@@ -247,6 +275,8 @@ const { chromium } = require('playwright');
     try {
       await page.locator('#manual-compaction-status').waitFor();
       await peer.locator('#manual-compaction-status').waitFor();
+      assert.equal(await peer.evaluate(async params => (await rpc('context.compact.cancel', params)).status, old), 'not_active');
+      assert(await cancel.isEnabled());
       await peer.route('**/api/events?*', async route => {
         if (droppedFinish) return route.continue();
         const response = await route.fetch();
@@ -274,7 +304,7 @@ const { chromium } = require('playwright');
     await peer.close();
     await page.waitForFunction(() => !state.sending && elements.toast.textContent.includes('已压缩'));
     assert.equal(requests.filter(r => r.method === 'turn.start').length, turnsBeforeCompact);
-    assert.deepEqual(requests.filter(r => r.method === 'context.compact').map(r => r.params.focus), ['保留验证证据']);
+    assert.deepEqual(requests.filter(r => r.method === 'context.compact').map(r => r.params.focus), ['取消样例', '保留验证证据']);
     assert.equal(await page.evaluate(() => state.selectedSession.message_count), 6);
     const summaryToggle = page.locator('#history-summary summary');
     const summaryText = page.locator('#history-summary-text');
@@ -297,7 +327,7 @@ const { chromium } = require('playwright');
       await page.locator('#inspector-close').click();
     }
     assert.equal(requests.filter(r => r.method === 'context.summary').length, 2);
-    assert.equal(requests.filter(r => r.method === 'context.compact').length, 1);
+    assert.equal(requests.filter(r => r.method === 'context.compact').length, 2);
     await prompt.fill('/sandbox');
     await prompt.press('Enter');
     assert(await choices.isVisible());
@@ -377,7 +407,7 @@ const { chromium } = require('playwright');
       await page.unroute('**/bootstrap.js');
     }
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, realModelCalls: 0, checks: ['draft', 'double-send', 'title', 'reload', 'same-id-retry', 'verification', 'project-rules', 'skill-catalog', 'manual-skill', 'model-skill', 'skill-expiry', 'mobile', 'focused-compact', 'legacy-compact-guard', 'slash-status', 'slash-settings', 'persisted-compact-summary', 'cross-tab-compaction'], screenshots: out }));
+    console.log(JSON.stringify({ passed: true, realModelCalls: 0, checks: ['draft', 'double-send', 'title', 'reload', 'same-id-retry', 'verification', 'project-rules', 'skill-catalog', 'manual-skill', 'model-skill', 'skill-expiry', 'mobile', 'focused-compact', 'legacy-compact-guard', 'slash-status', 'slash-settings', 'persisted-compact-summary', 'cross-tab-compaction', 'scoped-compaction-cancel'], screenshots: out }));
   } catch (error) {
     if (page) console.error(await page.evaluate(() => ({ session: state.selectedSession, toast: elements.toast.textContent, activities: state.activities })));
     console.error(stderr);

@@ -27,18 +27,18 @@ from my_agent.workspace import Workspace
 
 
 def main():
-    release = threading.Event()
-    if "--gate-compaction" in sys.argv:
+    gated = "--gate-compaction" in sys.argv
+    release = threading.Semaphore(0)
+    if gated:
         def read_release():
-            if sys.stdin.readline().strip() == "release":
-                release.set()
+            for line in sys.stdin:
+                if line.strip() == "release":
+                    release.release()
         threading.Thread(target=read_release, daemon=True).start()
-    else:
-        release.set()
 
     class FixtureAdapter(ScriptedProviderAdapter):
         def stream_once(self, request, cancel_event=None):
-            if request.system_prompt.startswith(INSTRUCTIONS) and not release.wait(30):
+            if gated and request.system_prompt.startswith(INSTRUCTIONS) and not release.acquire(timeout=30):
                 raise TimeoutError("test did not release manual compaction")
             return super().stream_once(request, cancel_event=cancel_event)
 

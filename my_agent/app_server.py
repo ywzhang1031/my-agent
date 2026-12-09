@@ -31,7 +31,7 @@ from .protocol import (
 from .rpc import RequestEnvelope, ResponseEnvelope
 from .runtime import AgentRuntime
 from .sandbox import SANDBOX_PROFILES, get_sandbox_profile, sandbox_availability
-from .service import AgentService, ServiceSessionView
+from .service import AgentService, ManualCompactionCancelled, ServiceSessionView
 from .server_instance import ServerInstanceLease
 from .session import SessionState, SessionStore, message_to_dict, normalize_session_title
 from .verification import read_verification
@@ -193,6 +193,7 @@ class AppServer:
             "context.inspect": self._inspect_context,
             "context.summary": self._read_context_summary,
             "context.compact": self._compact_context,
+            "context.compact.cancel": self._cancel_compaction,
             "turn.start": self._start_turn,
             "turn.retry": self._retry_turn,
             "turn.recover": self._recover_turn,
@@ -492,7 +493,17 @@ class AppServer:
         focus = params.get("focus", "")
         if not isinstance(focus, str):
             raise ValueError("focus must be a string")
-        return {"context": self.agent_service.compact_context(session_id, focus.strip()).to_dict()}
+        try:
+            return {"context": self.agent_service.compact_context(session_id, focus.strip()).to_dict()}
+        except ManualCompactionCancelled as exc:
+            raise _RpcCallError("compaction_cancelled", str(exc)) from exc
+
+    def _cancel_compaction(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._check_params(params, required={"session_id", "operation_id"})
+        session_id = self._required_string(params, "session_id")
+        operation_id = self._required_string(params, "operation_id")
+        self._require_active_session(session_id)
+        return {"status": self.agent_service.cancel_compaction(session_id, operation_id)}
 
     def _start_turn(self, params: dict[str, Any]) -> dict[str, Any]:
         self._check_params(params, required={"session_id", "user_input"}, optional={"skills"})

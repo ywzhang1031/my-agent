@@ -221,6 +221,8 @@ class ContextCompactedEvent(AgentEvent):
 @dataclass(frozen=True, kw_only=True)
 class ManualCompactionStatusEvent(AgentEvent):
     active: bool
+    operation_id: str
+    cancel_requested: bool
     event_type: ClassVar[EventType] = EventType.MANUAL_COMPACTION_STATUS
 
 

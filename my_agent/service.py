@@ -5,6 +5,7 @@ import copy
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping
+from uuid import uuid4
 
 from .control import ApprovalDecision, ApprovalGrant
 from .database import StorageError
@@ -104,6 +105,16 @@ class ServiceSessionView:
 
 
 @dataclass
+class _ManualCompaction:
+    operation_id: str = field(default_factory=lambda: uuid4().hex)
+    cancel: threading.Event = field(default_factory=threading.Event)
+
+
+class ManualCompactionCancelled(RuntimeError):
+    pass
+
+
+@dataclass
 class _SessionHandle:
     runtime: AgentRuntime
     projection: SessionProjection
@@ -115,7 +126,7 @@ class _SessionHandle:
     forwarder: threading.Thread | None = None
     lock: threading.RLock = field(default_factory=threading.RLock)
     operation_lock: threading.Lock = field(default_factory=threading.Lock)
-    compact_cancel: threading.Event | None = None
+    manual_compaction: _ManualCompaction | None = None
     closed: bool = False
     staged_events: list[AgentEventType] | None = None
     persistence_error: str | None = None
@@ -181,8 +192,8 @@ class AgentService:
                 raise ValueError(f"session is not registered: {session_id}")
             with handle.operation_lock:
                 handle.closed = True
-                if handle.compact_cancel:
-                    handle.compact_cancel.set()
+                if handle.manual_compaction:
+                    handle.manual_compaction.cancel.set()
                 del self._sessions[session_id]
         self._close_handle(handle, timeout)
 
@@ -192,10 +203,7 @@ class AgentService:
         with handle.operation_lock:
             if handle.closed:
                 raise ValueError(f"session is not registered: {command.session_id}")
-            if handle.compact_cancel:
-                if isinstance(command, InterruptTurnCommand):
-                    handle.compact_cancel.set()
-                    return
+            if handle.manual_compaction:
                 raise RuntimeError("session is compacting history")
             if handle.persistence_error and not isinstance(command, InterruptTurnCommand):
                 raise StorageError("session storage failed; restart and recover before continuing")
@@ -360,28 +368,51 @@ class AgentService:
         handle = self._handle(session_id)
         return handle.runtime.loop.inspect_context(handle.runtime.session)
 
+    def _publish_compaction_status(self, handle: _SessionHandle, op: _ManualCompaction, *, active: bool) -> None:
+        self._publish(handle, ManualCompactionStatusEvent, AgentState.IDLE, turn_id=None, durable=False,
+                      active=active, operation_id=op.operation_id, cancel_requested=op.cancel.is_set())
+
+    def cancel_compaction(self, session_id: str, operation_id: str) -> str:
+        handle = self._handle(session_id)
+        with handle.operation_lock:
+            op = handle.manual_compaction
+            if handle.closed or op is None or op.operation_id != operation_id:
+                return "not_active"
+            if not op.cancel.is_set():
+                op.cancel.set()
+                self._publish_compaction_status(handle, op, active=True)
+            return "cancelling"
+
     def compact_context(self, session_id: str, focus: str = ""):
         handle = self._handle(session_id)
         state = handle.runtime.session
         with handle.operation_lock:
             if handle.closed or handle.persistence_error:
                 raise RuntimeError("session unavailable; reopen it before compacting")
-            if handle.forwarding or state.pending_turn or handle.compact_cancel:
+            if handle.forwarding or state.pending_turn or handle.manual_compaction:
                 raise RuntimeError("finish or recover the pending operation before manual compaction")
             trial = replace(state)
-            # Reserve start, possible commit, and finish so failure cleanup needs no storage write.
-            last = handle.sequence + 3
+            # Include cancellation so failure cleanup never needs another sequence reservation.
+            last = handle.sequence + 4
             if self._event_store and last > handle.reserved_through:
                 handle.reserved_through = self._event_store.reserve_sequences(session_id, last)
-            self._publish(handle, ManualCompactionStatusEvent, AgentState.IDLE,
-                          turn_id=None, durable=False, active=True)
-            cancel = handle.compact_cancel = threading.Event()
+            op = _ManualCompaction()
+            self._publish_compaction_status(handle, op, active=True)
+            handle.manual_compaction = op
         try:
             # Never hold a SQLite write transaction during model I/O.
-            snapshot = handle.runtime.loop.prepare_context(trial, manual_focus=focus, cancel_event=cancel)
+            snapshot = handle.runtime.loop.prepare_context(trial, manual_focus=focus, cancel_event=op.cancel)
+        except BaseException as exc:
             with handle.operation_lock:
-                if handle.closed or cancel.is_set():
-                    raise RuntimeError("compaction cancelled; original context unchanged")
+                handle.manual_compaction = None
+                self._publish_compaction_status(handle, op, active=False)
+                if isinstance(exc, Exception) and op.cancel.is_set():
+                    raise ManualCompactionCancelled("compaction cancelled; original context unchanged") from exc
+            raise
+        with handle.operation_lock:
+            try:
+                if handle.closed or op.cancel.is_set():
+                    raise ManualCompactionCancelled("compaction cancelled; original context unchanged")
                 if snapshot.compacted_messages:
                     try:
                         with self._checkpoint(handle):
@@ -394,11 +425,10 @@ class AgentService:
                     state.context_summary, state.summarized_message_count = trial.context_summary, trial.summarized_message_count
                     state.revision, state.updated_at = trial.revision, trial.updated_at
                 return snapshot
-        finally:
-            with handle.operation_lock:
-                handle.compact_cancel = None
-                self._publish(handle, ManualCompactionStatusEvent, AgentState.IDLE,
-                              turn_id=None, durable=False, active=False)
+            finally:
+                # Retire the ID under the commit lock, before a late cancel can claim success.
+                handle.manual_compaction = None
+                self._publish_compaction_status(handle, op, active=False)
 
     def permission_grants(self, session_id: str) -> tuple[ApprovalGrant, ...]:
         return self._handle(session_id).runtime.permission_grants()
@@ -446,8 +476,8 @@ class AgentService:
             for handle in handles:
                 with handle.operation_lock:
                     handle.closed = True
-                    if handle.compact_cancel:
-                        handle.compact_cancel.set()
+                    if handle.manual_compaction:
+                        handle.manual_compaction.cancel.set()
             self._sessions.clear()
         for handle in handles:
             self._close_handle(handle, timeout)
