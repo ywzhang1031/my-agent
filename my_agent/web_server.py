@@ -130,6 +130,7 @@ class LocalWebServer:
                     return
                 static_files = {
                     "/": ("index.html", "text/html; charset=utf-8"),
+                    "/side": ("index.html", "text/html; charset=utf-8"),
                     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
                     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
                 }
@@ -278,11 +279,13 @@ class LocalWebServer:
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Referrer-Policy", "no-referrer")
-                self.send_header("X-Frame-Options", "DENY")
+                embedded = urlsplit(self.path).path == "/side"
+                self.send_header("X-Frame-Options", "SAMEORIGIN" if embedded else "DENY")
                 self.send_header(
                     "Content-Security-Policy",
                     "default-src 'self'; script-src 'self'; style-src 'self'; "
-                    "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'",
+                    "connect-src 'self'; img-src 'self' data:; "
+                    + ("frame-src 'none'; frame-ancestors 'self'" if embedded else "frame-src 'self'; frame-ancestors 'none'"),
                 )
                 self.end_headers()
                 if body:

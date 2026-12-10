@@ -321,7 +321,7 @@ const { chromium } = require('playwright');
       assert(!peerCalls.some(method => ['context.compact', 'turn.start'].includes(method)));
       assert.equal(await peer.evaluate(async () => (await rpc('context.summary', {session_id:selectedSessionID()})).summary.text), '');
     } finally {
-      child.stdin.end('release\n');
+      child.stdin.write('release\n');
     }
     await peer.waitForFunction(() => elements.manualCompactionStatus.hidden && !elements.promptInput.disabled);
     assert(droppedFinish);
@@ -431,10 +431,72 @@ const { chromium } = require('playwright');
       assert(!requests.slice(before).some(r => ['context.compact', 'turn.start', 'session.create'].includes(r.method)));
       await page.unroute('**/bootstrap.js');
     }
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await page.reload();
+    await page.waitForFunction(() => selectedSessionID() && !elements.promptInput.disabled);
+    await page.locator('#new-session').click();
+    await prompt.fill('Compare alpha and beta');
+    await prompt.press('Enter');
+    await page.waitForFunction(() => state.selectedSession?.message_count === 2);
+    const parentID = await page.evaluate(() => selectedSessionID());
+    const origin = page.locator('[data-message-index="0"]');
+    await origin.locator('.message-body').evaluate(el => {
+      const range = document.createRange();
+      range.setStart(el.firstChild, 18); range.setEnd(el.firstChild, 22);
+      getSelection().removeAllRanges(); getSelection().addRange(range);
+    });
+    const beforeSide = requests.length;
+    await origin.getByRole('button', {name:'追问'}).click();
+    const side = page.frameLocator('iframe[title="独立侧聊"]');
+    await side.getByRole('button', {name:'回到原文'}).waitFor();
+    assert.equal(await side.locator('.fork-origin blockquote').innerText(), 'beta');
+    assert(!requests.slice(beforeSide).some(r => r.method === 'session.create'));
+    await side.locator('#model-menu-trigger').click();
+    await side.locator('#model-menu [data-value="scripted/side-model"]').click();
+    await prompt.fill('later parent message');
+    await prompt.press('Enter');
+    await page.waitForFunction(() => state.selectedSession?.message_count === 4);
+    await side.locator('#prompt-input').fill('side-only probe');
+    await side.locator('#send-prompt').click();
+    await side.locator('#stop-turn').waitFor();
+    await page.locator('#dock-context').click();
+    assert(!(await page.locator('#side-panel').isVisible()));
+    await prompt.fill('parent while side running');
+    await prompt.press('Enter');
+    await page.waitForFunction(() => state.selectedSession?.message_count === 6);
+    assert.match(await page.locator('#conversation').innerText(), /main context clean/);
+    child.stdin.end('release\n');
+    await page.locator('#dock-chat').click();
+    await side.locator('#stop-turn').waitFor({state:'hidden'});
+    await side.locator('#conversation .message-assistant .message-body:not(:empty)').last().waitFor();
+    assert.match(await side.locator('#conversation').innerText(), /fork verified/);
+    assert.equal(await page.locator('#model-menu-value').innerText(), 'scripted-model');
+    const parentRead = await page.evaluate(id => rpc('session.read', {session_id:id}), parentID);
+    assert(!JSON.stringify(parentRead.messages).includes('side-only probe'));
+    const sideID = await page.evaluate(async id =>
+      (await rpc('session.list')).sessions.find(s => s.parent_session_id === id).session_id, parentID);
+    assert.notEqual(parentID, sideID);
+    await side.getByRole('button', {name:'回到原文'}).click();
+    await page.waitForFunction(() => getSelection().toString() === 'beta');
+    await page.screenshot({ path: path.join(out, 'side-follow-up.png') });
+    await page.reload();
+    await page.waitForFunction(id => selectedSessionID() === id, parentID);
+    await origin.getByRole('button', {name:/↳ side-only probe/}).click();
+    await side.getByText('fork verified', {exact:true}).waitFor();
+    assert.equal(await side.locator('#model-menu-value').innerText(), 'side-model');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('#side-toggle').click();
+    await side.getByText('fork verified', {exact:true}).waitFor();
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.screenshot({ path: path.join(out, 'mobile-side-follow-up.png') });
+    await page.locator('#inspector-close').click();
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, realModelCalls: 0, checks: ['draft', 'double-send', 'title', 'reload', 'same-id-retry', 'verification', 'project-rules', 'project-memory', 'skill-catalog', 'manual-skill', 'model-skill', 'skill-expiry', 'mobile', 'focused-compact', 'legacy-compact-guard', 'slash-status', 'slash-settings', 'persisted-compact-summary', 'cross-tab-compaction', 'scoped-compaction-cancel'], screenshots: out }));
+    console.log(JSON.stringify({ passed: true, realModelCalls: 0, checks: ['draft', 'double-send', 'title', 'reload', 'same-id-retry', 'verification', 'project-rules', 'project-memory', 'skill-catalog', 'manual-skill', 'model-skill', 'skill-expiry', 'mobile', 'focused-compact', 'legacy-compact-guard', 'slash-status', 'slash-settings', 'persisted-compact-summary', 'cross-tab-compaction', 'scoped-compaction-cancel', 'linked-side-chat'], screenshots: out }));
   } catch (error) {
     if (page) console.error(await page.evaluate(() => ({ session: state.selectedSession, toast: elements.toast.textContent, activities: state.activities })));
+    const side = page?.frames().find(frame => new URL(frame.url()).pathname === '/side');
+    if (side) console.error(await side.evaluate(() => ({ session: state.selectedSession, chat: elements.conversation.innerText,
+      error: elements.toast.textContent, activities: state.activities.slice(0, 4) })));
     console.error(stderr);
     throw error;
   } finally {

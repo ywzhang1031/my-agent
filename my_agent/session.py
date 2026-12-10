@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import re
 import secrets
@@ -50,6 +51,31 @@ class ProposedPlan:
     status: str = "proposed"
 
 
+@dataclass(frozen=True)
+class ForkAnchor:
+    message_index: int
+    start: int
+    length: int
+
+    @classmethod
+    def parse(cls, raw: Any) -> ForkAnchor | None:
+        if raw is None:
+            return None
+        if not isinstance(raw, dict) or set(raw) != {"message_index", "start", "length"} or any(
+            type(v) is not int or v < 0 for v in raw.values()
+        ) or not 1 <= raw["length"] <= 240:
+            raise ValueError("invalid side chat anchor")
+        return cls(**raw)
+
+    def quote(self, messages: list[Message]) -> str:
+        if self.message_index >= len(messages):
+            raise ValueError("anchor message is not in finished history")
+        message = messages[self.message_index]
+        if not isinstance(message, (UserMessage, AssistantMessage)) or self.start + self.length > len(message.content):
+            raise ValueError("anchor must refer to visible message text")
+        return message.content[self.start:self.start + self.length]
+
+
 @dataclass
 class SessionState:
     session_id: str
@@ -74,6 +100,20 @@ class SessionState:
     goal: GoalState | None = None
     proposed_plan: ProposedPlan | None = None
     pending_turn: PendingTurn | None = None
+    parent_session_id: str | None = None
+    fork_message_count: int = 0
+    fork_anchor: ForkAnchor | None = None
+
+    def fork_boundary(self, anchor: ForkAnchor | None) -> int:
+        end = self.finished_message_count()
+        if not anchor:
+            return end
+        anchor.quote(self.messages[:end])
+        return next((i for i in range(anchor.message_index + 1, end)
+                     if isinstance(self.messages[i], UserMessage)), end)
+
+    def finished_message_count(self) -> int:
+        return self.pending_turn.message_start if self.pending_turn else len(self.messages)
 
     def current_project_rules(self) -> ProjectRules | None:
         # Keep snapshots with the originating user message, outside lossy summaries.
@@ -118,6 +158,9 @@ class SessionSummary:
     workspace: str
     updated_at: str
     message_count: int
+    parent_session_id: str | None = None
+
+    fork_anchor: ForkAnchor | None = None
 
 
 class SessionStore:
@@ -125,7 +168,18 @@ class SessionStore:
         self.root = Path(root).expanduser().resolve()
         self.database = Database(self.root)
 
-    def create(self, workspace: str | Path) -> SessionState:
+    def create(self, workspace: str | Path, *, parent: SessionState | None = None,
+               through: int = 0, anchor: ForkAnchor | None = None) -> SessionState:
+        if parent is not None:
+            if parent.workspace != str(Path(workspace).resolve()) or parent.parent_session_id:
+                raise ValueError("side chat requires a main session in the same workspace")
+            end = parent.finished_message_count()
+            if anchor and through != parent.fork_boundary(anchor):
+                raise ValueError("fork boundary does not match the source turn")
+            if type(through) is not int or not 0 <= through <= end or (
+                through < end and not isinstance(parent.messages[through], UserMessage)
+            ):
+                raise ValueError("fork boundary must be the end of a finished turn")
         self.root.mkdir(parents=True, exist_ok=True)
         while True:
             session_id = f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
@@ -144,6 +198,15 @@ class SessionStore:
             created_at=now,
             updated_at=now,
         )
+        if parent is not None:
+            state.parent_session_id = parent.session_id
+            state.fork_message_count = through
+            state.fork_anchor = anchor
+            state.messages = copy.deepcopy(parent.messages[:through])
+            # A later compaction may cover turns past the fork. Never import that future history.
+            if parent.summarized_message_count <= through:
+                state.context_summary = parent.context_summary
+                state.summarized_message_count = parent.summarized_message_count
         self.save(state)
         return state
 
@@ -212,6 +275,8 @@ class SessionStore:
                 session_id=metadata["session_id"], title=metadata.get("title", ""),
                 workspace=metadata["workspace"], updated_at=metadata["updated_at"],
                 message_count=len(metadata["messages"]),
+                parent_session_id=metadata.get("parent_session_id"),
+                fork_anchor=ForkAnchor.parse(metadata.get("fork_anchor")),
             ))
         return sorted(sessions, key=lambda item: item.updated_at, reverse=True)
 
@@ -233,6 +298,9 @@ def session_from_dict(metadata: dict[str, Any], session_dir: Path, *, revision: 
         checkpoint_status=str(metadata.get("checkpoint_status", "idle")),
         turn_counter=int(metadata.get("turn_counter", sum(isinstance(m, UserMessage) for m in messages))),
         title=str(metadata.get("title", "")),
+        parent_session_id=metadata.get("parent_session_id"),
+        fork_message_count=metadata.get("fork_message_count", 0),
+        fork_anchor=ForkAnchor.parse(metadata.get("fork_anchor")),
         messages=messages,
         context_summary=metadata.get("context_summary", ""),
         summarized_message_count=int(metadata.get("summarized_message_count", 0)),
@@ -260,6 +328,9 @@ def session_to_dict(state: SessionState) -> dict[str, Any]:
     return {
         "session_id": state.session_id,
         "title": state.title,
+        "parent_session_id": state.parent_session_id,
+        "fork_message_count": state.fork_message_count,
+        "fork_anchor": asdict(state.fork_anchor) if state.fork_anchor else None,
         "workspace": state.workspace,
         "created_at": state.created_at,
         "updated_at": state.updated_at,

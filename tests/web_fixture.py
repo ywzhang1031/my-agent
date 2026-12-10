@@ -5,6 +5,7 @@ import signal
 import sys
 import tempfile
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 from my_agent.agent_loop import AgentLoop
@@ -38,6 +39,20 @@ def main():
 
     class FixtureAdapter(ScriptedProviderAdapter):
         def stream_once(self, request, cancel_event=None):
+            if request.messages[-1].content == "parent while side running":
+                clean = not any("side-only probe" in m.content or "Quoted from the parent" in m.content
+                                for m in request.messages)
+                self._replies.insert(0, ModelResponse.from_parts(text="main context clean" if clean else "crossed streams",
+                    metadata=ModelMetadata(provider_id="scripted", model_id=self.profile.model_id)))
+            if request.messages[-1].content == "side-only probe":
+                contents = [m.content for m in request.messages]
+                result = (self.profile.model_id == "side-model" and "Compare alpha and beta" in contents
+                          and any(c.endswith("follow-up:\nbeta") for c in contents)
+                          and "later parent message" not in contents)
+                self._replies.insert(0, ModelResponse.from_parts(text="fork verified" if result else "wrong fork",
+                    metadata=ModelMetadata(provider_id="scripted", model_id=self.profile.model_id)))
+                if gated and not release.acquire(timeout=30):
+                    raise TimeoutError("test did not release side chat")
             if gated and request.system_prompt.startswith(INSTRUCTIONS) and not release.acquire(timeout=30):
                 raise TimeoutError("test did not release manual compaction")
             return super().stream_once(request, cancel_event=cancel_event)
@@ -61,7 +76,8 @@ def main():
                                event_store=EventStore(store.root))
 
         def factory(state, model_ref, mode_id, permission_profile_id, sandbox_mode):
-            state.provider_id, state.model_id = "scripted", "scripted-model"
+            state.provider_id = "scripted"
+            state.model_id = model_ref.split("/", 1)[1] if model_ref else state.model_id or "scripted-model"
             state.mode_id = mode_id or state.mode_id
             mode = get_mode(state.mode_id)
             replies = [ModelResponse.from_parts(text="Offline fixture response", metadata=ModelMetadata(
@@ -69,15 +85,18 @@ def main():
             if state.title == "Auto-select fixture skill":
                 replies.insert(0, ModelResponse.from_parts(tool_calls=[ToolCall("fixture-skill", "load_skill", {"name": "fixture-review"})],
                     stop_reason=StopReason.TOOL_CALLS, metadata=ModelMetadata(provider_id="scripted", model_id="scripted-model")))
-            loop = AgentLoop(workspace=Workspace(root), model=ModelInvoker(FixtureAdapter(replies)),
+            adapter = FixtureAdapter(replies)
+            adapter.profile = replace(adapter.profile, model_id=state.model_id)
+            loop = AgentLoop(workspace=Workspace(root), model=ModelInvoker(adapter),
                              tools=build_tool_registry(mode), permissions=PermissionPolicy(),
                              trace=TraceRecorder(state.trace_path), mode=mode)
             return AgentRuntime(loop, state, interactive_approvals=False)
 
         app = AppServer(workspace=root, session_store=store, agent_service=service, runtime_factory=factory,
-                        models=(ConfiguredModel(provider_id="scripted", model_id="scripted-model",
-                                                description="Offline fixture", context_window_tokens=10000,
-                                                max_output_tokens=1000),), modes=COLLABORATION_MODES)
+                        models=tuple(ConfiguredModel(provider_id="scripted", model_id=name,
+                                     description="Offline fixture", context_window_tokens=10000,
+                                     max_output_tokens=1000) for name in ("scripted-model", "side-model")),
+                        modes=COLLABORATION_MODES)
         server = LocalWebServer(app, port=0)
         print(server.url, flush=True)
         try:

@@ -34,7 +34,7 @@ from .runtime import AgentRuntime
 from .sandbox import SANDBOX_PROFILES, get_sandbox_profile, sandbox_availability
 from .service import AgentService, ManualCompactionCancelled, ServiceSessionView
 from .server_instance import ServerInstanceLease
-from .session import SessionState, SessionStore, message_to_dict, normalize_session_title
+from .session import ForkAnchor, SessionState, SessionStore, message_to_dict, normalize_session_title
 from .verification import read_verification
 from .database import StorageError
 from .request_store import MUTATING_METHODS, RequestStore
@@ -178,6 +178,7 @@ class AppServer:
     def _build_handlers(self) -> dict[str, Callable[[dict[str, Any]], dict[str, Any]]]:
         return {
             "session.create": self._create_session,
+            "session.side.inspect": self._inspect_side,
             "session.list": self._list_sessions,
             "session.read": self._read_session,
             "verification.read": self._read_verification,
@@ -248,6 +249,30 @@ class AppServer:
         self.project_memory.delete(self._required_string(params, "memory_id"))
         return {}
 
+    def _side_source(self, session_id: str) -> SessionState:
+        parent = self.session_store.load(session_id, recover=False)
+        self._require_workspace(parent)
+        if parent.parent_session_id:
+            raise ValueError("a side chat cannot have another side chat")
+        return parent
+
+    def _side_id(self, parent_id: str, anchor: ForkAnchor | None) -> str | None:
+        with self.session_store.database.transaction() as db:
+            row = db.execute("""SELECT session_id FROM sessions WHERE json_extract(data, '$.parent_session_id')=?
+                AND json_extract(data, '$.fork_anchor.message_index') IS ?
+                AND json_extract(data, '$.fork_anchor.start') IS ? AND json_extract(data, '$.fork_anchor.length') IS ?""",
+                (parent_id, anchor.message_index if anchor else None, anchor.start if anchor else None,
+                 anchor.length if anchor else None)).fetchone()
+        return row[0] if row else None
+
+    def _inspect_side(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._check_params(params, required={"session_id"}, optional={"anchor"})
+        parent = self._side_source(self._required_string(params, "session_id"))
+        anchor = ForkAnchor.parse(params.get("anchor"))
+        return {"side_session_id": self._side_id(parent.session_id, anchor), "through": parent.fork_boundary(anchor),
+                "quote": anchor.quote(parent.messages) if anchor else "", "mode_id": parent.mode_id,
+                "provider_id": parent.provider_id, "model_id": parent.model_id}
+
     def _create_session(self, params: dict[str, Any]) -> dict[str, Any]:
         self._check_params(
             params,
@@ -257,6 +282,7 @@ class AppServer:
                 "permission_profile_id",
                 "sandbox_mode",
                 "title",
+                "parent_session_id", "through", "anchor",
             },
         )
         title = self._optional_string(params, "title")
@@ -284,7 +310,15 @@ class AppServer:
                     f"{availability.unavailable_reason}"
                 )
         with self._lifecycle_lock:
-            state = self.session_store.create(self.workspace)
+            parent = None
+            anchor = ForkAnchor.parse(params.get("anchor"))
+            if {"parent_session_id", "through", "anchor"} & params.keys():
+                parent = self._side_source(self._required_string(params, "parent_session_id"))
+                if "through" not in params:
+                    raise ValueError("missing fork boundary")
+                if (existing := self._side_id(parent.session_id, anchor)) is not None:
+                    raise _RpcCallError("side_exists", "Side chat already exists", data={"session_id": existing})
+            state = self.session_store.create(self.workspace, parent=parent, through=params.get("through", 0), anchor=anchor)
             if title is not None:
                 state.title = title
             if permission_profile_id is not None:
@@ -744,6 +778,9 @@ class AppServer:
             "session_id": state.session_id,
             "title": state.title,
             "workspace": state.workspace,
+            "parent_session_id": state.parent_session_id,
+            "fork_message_count": state.fork_message_count,
+            "finished_message_count": state.finished_message_count(),
             "created_at": state.created_at,
             "updated_at": state.updated_at,
             "message_count": len(state.messages),

@@ -74,6 +74,11 @@ class LocalWebServerTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
             self.assertIn("My Agent", response.read().decode("utf-8"))
             self.assertIn("default-src 'self'", response.headers["Content-Security-Policy"])
+            self.assertEqual(response.headers["X-Frame-Options"], "DENY")
+        with self.request("/side?parent=test") as response:
+            self.assertEqual(response.headers["X-Frame-Options"], "SAMEORIGIN")
+            self.assertIn("frame-ancestors 'self'", response.headers["Content-Security-Policy"])
+            self.assertIn("frame-src 'none'", response.headers["Content-Security-Policy"])
         with self.request("/bootstrap.js") as response:
             bootstrap = response.read().decode("utf-8")
             self.assertIn("test-token", bootstrap)

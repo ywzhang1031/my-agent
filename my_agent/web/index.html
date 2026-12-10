@@ -87,6 +87,7 @@
               <div class="choice-menu-popover" id="permission-menu" role="listbox" aria-label="选择权限策略" hidden></div>
             </div>
             <button class="icon-button inspector-toggle" id="inspector-toggle" type="button" title="上下文与活动" aria-label="上下文与活动">ⓘ</button>
+            <button class="icon-button" id="side-toggle" type="button" title="打开侧聊" aria-label="打开侧聊" aria-expanded="false" aria-controls="side-panel" disabled>◫</button>
           </div>
         </header>
 
@@ -177,9 +178,20 @@
 
       <aside class="inspector" id="inspector" aria-label="上下文与活动">
         <div class="inspector-header">
-          <strong>上下文</strong>
+          <div class="dock-views" role="group" aria-label="侧栏视图">
+            <button type="button" id="dock-context" aria-pressed="true">上下文</button>
+            <button type="button" id="dock-chat" aria-pressed="false" disabled>侧聊</button>
+          </div>
           <button class="icon-button inspector-close" id="inspector-close" type="button" title="关闭" aria-label="关闭">×</button>
         </div>
+        <div id="side-panel" hidden>
+          <details id="side-threads" hidden>
+            <summary>已有追问</summary>
+            <div></div>
+          </details>
+          <div id="side-frame"></div>
+        </div>
+        <div id="context-panel">
         <div class="context-total">
           <div>
             <strong id="context-percent">0%</strong>
@@ -268,6 +280,7 @@
           <button class="text-button" id="clear-activity" type="button">清空</button>
         </div>
         <div class="activity-list" id="activity-list"></div>
+        </div>
       </aside>
     </div>
     <div class="session-context-menu" id="session-context-menu" role="menu" aria-label="会话操作" hidden>

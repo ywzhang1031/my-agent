@@ -1,6 +1,18 @@
 "use strict";
 
 const bootstrap = window.__MY_AGENT__;
+const sideClient = location.pathname === "/side";
+const sideParams = new URLSearchParams(location.search);
+const sideParent = sideClient ? sideParams.get("parent") : null;
+const sourceAnchor = sideClient && sideParams.has("message_index") ? Object.fromEntries(
+  ["message_index", "start", "length"].map(key => [key, Number(sideParams.get(key))])
+) : null;
+document.body.classList.toggle("side-client", sideClient);
+let forkBoundary = null;
+let dockParent = null;
+let dockAnchor = null;
+let sourceQuote = "";
+const sourceTexts = new WeakMap();
 
 const elements = {
   body: document.body,
@@ -21,6 +33,11 @@ const elements = {
   sidebarToggle: document.querySelector("#sidebar-toggle"),
   inspectorToggle: document.querySelector("#inspector-toggle"),
   inspectorClose: document.querySelector("#inspector-close"),
+  sideToggle: document.querySelector("#side-toggle"),
+  dockContext: document.querySelector("#dock-context"),
+  dockChat: document.querySelector("#dock-chat"),
+  contextPanel: document.querySelector("#context-panel"),
+  sidePanel: document.querySelector("#side-panel"),
   backdrop: document.querySelector("#backdrop"),
   modeSelector: document.querySelector("#mode-selector"),
   sandboxMenuTrigger: document.querySelector("#sandbox-menu-trigger"),
@@ -155,10 +172,100 @@ function unavailableReason(command) {
 }
 
 function revealInspector(target) {
+  setDockView(false);
   if (elements.inspectorToggle.getClientRects().length) openOverlay("inspector-open");
   const details = target.closest("details");
   if (details) details.open = true;
   target.scrollIntoView({ block: "nearest" });
+}
+
+function setDockView(chat, anchor = dockAnchor) {
+  const sessionID = selectedSessionID();
+  if (chat && (sideClient || !sessionID || elements.dockChat.disabled)) return;
+  const host = document.querySelector("#side-frame");
+  if (chat && (!host.firstElementChild || anchorKey(anchor) !== anchorKey(dockAnchor))) {
+    const frame = document.createElement("iframe");
+    frame.title = "独立侧聊";
+    frame.src = "/side?" + new URLSearchParams({ parent: sessionID, ...anchor });
+    host.replaceChildren(frame);
+    dockParent = sessionID;
+    dockAnchor = anchor;
+    renderSideThreads();
+  }
+  elements.sidePanel.hidden = !chat;
+  elements.contextPanel.hidden = chat;
+  elements.body.classList.toggle("side-open", chat);
+  elements.dockChat.setAttribute("aria-pressed", String(chat));
+  elements.dockContext.setAttribute("aria-pressed", String(!chat));
+  elements.sideToggle.setAttribute("aria-expanded", String(chat));
+  if (chat && elements.inspectorToggle.getClientRects().length) openOverlay("inspector-open");
+  document.querySelector("#inspector").scrollTop = 0;
+}
+
+function anchorKey(anchor) {
+  return anchor ? [anchor.message_index, anchor.start, anchor.length].join(":") : "";
+}
+
+function renderSideThreads() {
+  if (sideClient) return;
+  const children = state.sessions.filter(s => s.parent_session_id && s.parent_session_id === selectedSessionID());
+  for (const group of elements.conversation.querySelectorAll(".message-followups")) {
+    const index = Number(group.parentElement.dataset.messageIndex);
+    group.replaceChildren(...children.filter(s => s.fork_anchor?.message_index === index).map(s => {
+      const link = document.createElement("button");
+      link.type = "button";
+      link.className = "thread-link";
+      link.textContent = "↳ " + sessionDisplayName(s);
+      link.onclick = () => setDockView(true, s.fork_anchor);
+      return link;
+    }));
+  }
+  const picker = document.querySelector("#side-threads");
+  picker.hidden = !children.length;
+  picker.querySelector("div").replaceChildren(...children.map(s => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = sessionDisplayName(s);
+    button.dataset.anchor = anchorKey(s.fork_anchor);
+    button.setAttribute("aria-pressed", String(anchorKey(s.fork_anchor) === anchorKey(dockAnchor)));
+    button.onclick = () => { picker.open = false; setDockView(true, s.fork_anchor); };
+    return button;
+  }));
+}
+
+function linkFollowUp(view, index, raw) {
+  view.article.dataset.messageIndex = index;
+  sourceTexts.set(view.article, raw);
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "follow-up";
+  button.textContent = "追问";
+  button.title = "选中原文后追问，或就这条消息追问";
+  button.onmousedown = event => event.preventDefault(); // Keep the selection when clicking.
+  button.onclick = () => {
+    const selection = window.getSelection();
+    const range = selection?.rangeCount && selection.getRangeAt(0);
+    let start = 0, text = raw;
+    if (range && !range.collapsed && view.body.contains(range.commonAncestorContainer)) {
+      text = range.toString();
+      const prefix = range.cloneRange();
+      prefix.selectNodeContents(view.body);
+      prefix.setEnd(range.startContainer, range.startOffset);
+      let offset = -1;
+      const occurrences = prefix.toString().split(text).length;
+      for (let n = 0; n < occurrences; n++) {
+        offset = raw.indexOf(text, offset + 1);
+        if (offset < 0) break;
+      }
+      if (!text || offset < 0) { showToast("请选择一段连续的原文，或取消选择后追问整条消息"); return; }
+      start = [...raw.slice(0, offset)].length;
+    }
+    setDockView(true, { message_index: index, start, length: Math.min([...text].length, 240) });
+  };
+  view.article.querySelector(".message-header").append(button);
+  const group = document.createElement("div");
+  group.className = "message-followups";
+  view.article.append(group);
 }
 
 function closeCommandMenu() {
@@ -327,6 +434,7 @@ function verifyServerInstance(response) {
 async function rpc(method, params = {}, id = requestID()) {
   const request = {
     method: "POST",
+    keepalive: method === "events.unsubscribe",
     headers: {
       "Content-Type": "application/json",
       "X-My-Agent-Token": bootstrap.token,
@@ -423,6 +531,7 @@ function updateSessionSummary(sessionID, updates = {}) {
 function renderSessionList() {
   const fragment = document.createDocumentFragment();
   for (const session of state.sessions) {
+    if (session.parent_session_id) continue;
     const row = document.createElement("div");
     row.className = "session-row";
     row.dataset.sessionId = session.session_id;
@@ -780,6 +889,15 @@ function bindChoiceKeys(menu, cancel) {
 function updateControls() {
   const session = state.selectedSession;
   const sessionID = selectedSessionID();
+  if (dockParent && sessionID !== dockParent) {
+    setDockView(false);
+    document.querySelector("#side-frame").replaceChildren();
+    dockParent = null;
+    dockAnchor = null;
+  }
+  elements.dockChat.disabled = elements.sideToggle.disabled =
+    sideClient || !sessionID || !supportedMethods.has("session.side.inspect");
+  elements.sideToggle.title = !sessionID ? "主对话发送首条消息后可打开侧聊" : "展开或收纳侧聊";
   const compacting = isCompacting(sessionID);
   const busy = state.sending || compacting || state.busySessions.has(sessionID);
   const pending = Boolean(session?.pending_turn_id);
@@ -1162,7 +1280,24 @@ function renderMessages(messages) {
   elements.conversation.replaceChildren(root);
 
   const historicalActivities = [];
-  for (const message of messages) {
+  if (sideClient && forkBoundary !== null) {
+    const origin = document.createElement("div");
+    origin.className = "fork-origin";
+    origin.textContent = `从主聊分叉 · 继承 ${forkBoundary} 条消息`;
+    if (sourceAnchor) {
+      const quote = document.createElement("blockquote");
+      quote.textContent = sourceQuote;
+      const back = document.createElement("button");
+      back.type = "button";
+      back.className = "text-button";
+      back.textContent = "回到原文";
+      back.onclick = () => parent.postMessage({ type: "side.source" }, location.origin);
+      origin.append(quote, back);
+    }
+    root.append(origin);
+    messages = messages.slice(forkBoundary);
+  }
+  for (const [index, message] of messages.entries()) {
     if (message.role === "tool") {
       historicalActivities.push({
         title: `${message.tool_name || "tool"} 已完成`,
@@ -1181,10 +1316,14 @@ function renderMessages(messages) {
       }
       continue;
     }
-    appendMessage(message.role, message.content || "", message.reasoning_content || "");
+    const view = appendMessage(message.role, message.content || "", message.reasoning_content || "");
+    if (!sideClient && message.content?.trim() && index < state.selectedSession.finished_message_count) {
+      linkFollowUp(view, index, message.content);
+    }
   }
 
   state.activities = historicalActivities.slice(-30);
+  renderSideThreads();
   renderActivities();
 
   renderLiveItems(selectedSessionID());
@@ -1729,6 +1868,7 @@ async function clearPermissionGrants() {
 async function refreshSessions() {
   const result = await rpc("session.list");
   state.sessions = result.sessions || [];
+  renderSideThreads();
   renderSessionList();
 }
 
@@ -1750,6 +1890,7 @@ async function selectSession(sessionID) {
     if (navigation !== state.navigationRevision) return;
     closeHistorySummary();
     state.selectedSession = result.session;
+    if (sideClient) forkBoundary = result.session.fork_message_count;
     state.draftCreation = null;
     state.selectedSkills.clear();
     if (state.skillCatalog) renderSkills(state.skillCatalog);
@@ -1974,6 +2115,7 @@ async function startTurn(userInput) {
     return;
   }
   if (command?.run || command?.choices) {
+    if (sideClient && command.name === "/new") { showToast("每个主聊有一个侧聊"); return; }
     if (text.length !== token.length) {
       showToast(command.name + " 不接受参数");
       return;
@@ -2014,6 +2156,7 @@ async function startTurn(userInput) {
         model_ref: `${draft.provider_id}/${draft.model_id}`,
         mode_id: draft.mode_id, permission_profile_id: draft.permission_profile_id,
         sandbox_mode: draft.sandbox_mode,
+        ...(sideClient ? { parent_session_id: sideParent, through: forkBoundary, anchor: sourceAnchor } : {}),
       }};
       const result = await rpc("session.create", state.draftCreation.params, state.draftCreation.id);
       closeHistorySummary();
@@ -2037,6 +2180,14 @@ async function startTurn(userInput) {
     state.selectedSkills.clear();
     if (state.skillCatalog) renderSkills(state.skillCatalog);
   } catch (error) {
+    if (sideClient && error.code === "side_exists") {
+      state.sending = false;
+      await refreshSessions();
+      await selectSession(error.data.session_id);
+      forkBoundary = state.selectedSession?.fork_message_count ?? forkBoundary;
+      showToast("已打开其他页面创建的侧聊；草稿尚未发送");
+      return;
+    }
     if (compact) {
       if (error.code === "compaction_cancelled") {
         showToast("本次压缩已取消，原上下文未变");
@@ -2374,6 +2525,11 @@ async function handleTerminalEvent(event, tone, detail) {
 async function handleEvent(event) {
   if (event.channel !== "event" || event.protocol_version !== bootstrap.protocolVersion) return;
   const sessionID = event.session_id;
+  if (sessionID !== selectedSessionID()) {
+    if (sideClient) return;
+    if (!sessionSummary(sessionID) && event.type === "turn.started") await refreshSessions();
+    if (sessionSummary(sessionID)?.parent_session_id) return;
+  }
   const payload = event.payload || {};
   const previous = state.lastSequence.get(sessionID) || 0;
   if (event.sequence <= previous) return;
@@ -2790,11 +2946,56 @@ function bindUI() {
     button.addEventListener("click", () => resolveApproval(button.dataset.approval));
   }
   elements.sidebarToggle.addEventListener("click", () => openOverlay("sidebar-open"));
-  elements.inspectorToggle.addEventListener("click", () => openOverlay("inspector-open"));
+  elements.sideToggle.addEventListener("click", () => setDockView(elements.sidePanel.hidden ||
+    (elements.inspectorToggle.getClientRects().length && !elements.body.classList.contains("inspector-open"))));
+  window.addEventListener("message", event => {
+    const frame = document.querySelector("#side-frame iframe");
+    if (!frame || event.origin !== location.origin || event.source !== frame.contentWindow ||
+        event.data?.type !== "side.source" || !dockAnchor || dockParent !== selectedSessionID()) return;
+    const article = elements.conversation.querySelector(`[data-message-index="${dockAnchor.message_index}"]`);
+    if (!article) return;
+    closeOverlays();
+    article.scrollIntoView({block: "center"});
+    article.tabIndex = -1;
+    article.focus({preventScroll: true});
+    article.animate([{backgroundColor: "#d9efe5"}, {backgroundColor: "transparent"}], {duration: 1400});
+    const raw = [...sourceTexts.get(article)];
+    const quote = raw.slice(dockAnchor.start, dockAnchor.start + dockAnchor.length).join("");
+    const nth = raw.slice(0, dockAnchor.start).join("").split(quote).length;
+    const body = article.querySelector(".message-body");
+    let start = -1;
+    for (let n = 0; n < nth; n++) {
+      start = body.textContent.indexOf(quote, start + 1);
+      if (start < 0) return; // Formatted whole-message excerpts may only resolve to the message.
+    }
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    let pos = 0;
+    while (walker.nextNode()) {
+      const node = walker.currentNode, end = pos + node.length;
+      if (pos <= start && start < end) range.setStart(node, start - pos);
+      if (pos < start + quote.length && start + quote.length <= end) {
+        range.setEnd(node, start + quote.length - pos);
+        window.getSelection().removeAllRanges();
+        window.getSelection().addRange(range);
+        break;
+      }
+      pos = end;
+    }
+  });
+  elements.dockChat.addEventListener("click", () => setDockView(true));
+  elements.dockContext.addEventListener("click", () => setDockView(false));
+  elements.inspectorToggle.addEventListener("click", () => { setDockView(false); openOverlay("inspector-open"); });
   elements.inspectorClose.addEventListener("click", closeOverlays);
   elements.backdrop.addEventListener("click", closeOverlays);
   window.addEventListener("beforeunload", () => {
     state.stopped = true;
+  });
+  window.addEventListener("pagehide", event => {
+    if (!event.persisted && state.subscriptionID) {
+      state.stopped = true;
+      void rpc("events.unsubscribe", { subscription_id: state.subscriptionID }).catch(() => {});
+    }
   });
 }
 
@@ -2831,8 +3032,26 @@ async function initialize() {
     await subscribeEvents();
     pollEvents();
     setConnection("已连接", "online");
-    if (state.sessions.length) await selectSession(state.sessions[0].session_id);
-    else createSession();
+    if (sideClient) {
+      const source = await rpc("session.side.inspect", { session_id: sideParent, anchor: sourceAnchor });
+      forkBoundary = source.through;
+      sourceQuote = source.quote;
+      if (source.side_session_id) {
+        await refreshSessions();
+        await selectSession(source.side_session_id);
+      } else {
+        createSession();
+        if (state.models.some(m => m.provider_id === source.provider_id && m.model_id === source.model_id)) {
+          Object.assign(state.selectedSession, { provider_id: source.provider_id, model_id: source.model_id,
+            mode_id: source.mode_id });
+          updateControls();
+        }
+      }
+    } else {
+      const first = state.sessions.find(session => !session.parent_session_id);
+      if (first) await selectSession(first.session_id);
+      else createSession();
+    }
     await refreshSkills();
   } catch (error) {
     setConnection("初始化失败", "offline");

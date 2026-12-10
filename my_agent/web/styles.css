@@ -639,6 +639,32 @@ textarea:disabled {
 }
 .rules-view[data-status="error"] { color: var(--danger); }
 
+.dock-views { display: flex; align-items: center; gap: 10px; }
+.dock-views button, .follow-up { border: 0; background: none; cursor: pointer; color: var(--muted); }
+.dock-views button { padding: 8px 0; border-bottom: 2px solid transparent; }
+.dock-views button[aria-pressed="true"] { color: var(--text); font-weight: 650; border-color: var(--accent); }
+.follow-up { margin-left: 10px; padding: 2px 5px; font-size: 12px; }
+.follow-up:hover { color: var(--accent); background: var(--accent-soft); }
+.message-followups { display: grid; justify-items: start; }
+.thread-link { border: 0; border-left: 2px solid var(--border); padding: 3px 8px; margin-top: 4px;
+  background: none; cursor: pointer; color: var(--accent); font-size: 12px; text-align: left; overflow-wrap: anywhere; }
+.fork-origin { margin: 0 0 18px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.fork-origin blockquote { margin: 6px 0; padding-left: 8px; border-left: 2px solid var(--border-strong); }
+body.side-open { --inspector-width: clamp(360px, 34vw, 600px); }
+body.side-open .topbar .sandbox-menu, body.side-open .topbar .permission-menu { display: none; }
+#side-panel { height: calc(100% - 52px); display: flex; flex-direction: column; }
+#side-threads { width: calc(100% - 24px); margin: 5px 12px; }
+#side-threads summary { cursor: pointer; color: var(--muted); font-size: 12px; padding: 6px 0; }
+#side-threads div { display: grid; max-height: 160px; overflow: auto; }
+#side-threads button { padding: 6px; border: 0; background: none; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+#side-threads button:hover, #side-threads button[aria-pressed="true"] { background: var(--accent-soft); }
+#side-frame { flex: 1; min-height: 0; }
+#side-frame iframe { display: block; border: 0; width: 100%; height: 100%; }
+.side-client #side-toggle, .side-client #dock-chat, .side-client #sidebar-toggle,
+.side-client .session-sidebar { display: none; }
+.side-client .app-shell { grid-template-columns: minmax(0,1fr); }
+.side-client .conversation-inner { padding-inline: 16px; }
+
 #memory-controls { border: 0; padding: 0; margin: 10px 0 0; min-width: 0; font-size: 12px; }
 #memory-list { color: var(--muted); }
 .memory-row { padding: 7px 0; border-bottom: 1px solid var(--border); }

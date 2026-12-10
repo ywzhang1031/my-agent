@@ -13,7 +13,7 @@ from my_agent.config import ConfiguredModel
 from my_agent.control import ApprovalGrant
 from my_agent.event_store import EventStore
 from my_agent.goals import GoalState, GoalStep
-from my_agent.messages import UserMessage
+from my_agent.messages import AssistantMessage, UserMessage
 from my_agent.modes import BUILD_MODE, COLLABORATION_MODES, get_mode
 from my_agent.permissions import PermissionPolicy
 from my_agent.rpc import (
@@ -232,6 +232,40 @@ class AppServerTests(unittest.TestCase):
             workspace=self.workspace,
         )
         replacement.release()
+
+    def test_fork_freezes_completed_prefix_and_stays_inside_workspace(self):
+        parent = self.store.create(self.workspace)
+        parent.messages = [UserMessage("source"), AssistantMessage("answer"), UserMessage("pending")]
+        parent.pending_turn = PendingTurn("t2", "pending", 2)
+        self.store.save(parent)
+        anchor = {"message_index": 1, "start": 1, "length": 3}
+        key = {"session_id": parent.session_id, "anchor": anchor}
+        draft = self.rpc("session.side.inspect", **key).result
+        self.assertEqual((draft["through"], draft["quote"], draft["side_session_id"]), (2, "nsw", None))
+        self.assertEqual(len(self.store.list_sessions()), 1)
+        self.assertFalse(self.rpc("session.side.inspect", session_id=parent.session_id,
+                                  anchor={**anchor, "message_index": 2}).ok)
+        parent.messages.append(AssistantMessage("later"))
+        parent.pending_turn = None
+        parent.summarized_message_count, parent.context_summary = 4, "too recent"
+        self.store.save(parent)
+        create = {"parent_session_id": parent.session_id, "through": draft["through"], "anchor": anchor}
+        self.assertFalse(self.rpc("session.create", **{**create, "through": 4}).ok)
+        sid = self.rpc("session.create", **create).result["session"]["session_id"]
+        child = self.store.load(sid)
+        self.assertEqual([m.content for m in child.messages], ["source", "answer"])
+        self.assertEqual(child.context_summary, "")
+        self.assertIsNone(child.pending_turn)
+        self.assertIsNone(child.goal)
+        self.assertEqual(self.rpc("session.create", **create).error.code, "side_exists")
+        self.assertEqual(self.rpc("session.side.inspect", **key).result["side_session_id"], sid)
+        second = self.rpc("session.create", **{**create, "anchor": {**anchor, "start": 0}})
+        self.assertTrue(second.ok)
+        self.assertNotEqual(second.result["session"]["session_id"], sid)
+        self.assertFalse(self.rpc("session.side.inspect", session_id=sid).ok)
+        other = self.store.create(self.workspace.parent)
+        self.assertEqual(self.rpc("session.create", parent_session_id=other.session_id, through=0).error.code,
+                         "workspace_mismatch")
 
     def test_app_server_exposes_a_process_instance_id(self) -> None:
         self.assertTrue(self.app.instance_id)

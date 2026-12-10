@@ -242,10 +242,12 @@ class ContextManager:
         catalog_messages = [UserMessage(content=catalog_prompt)] if catalog_prompt else []
         body_messages = [UserMessage(content=body_prompt)] if body_prompt else []
         summary = [_summary_message(state.context_summary)] if state.context_summary else []
+        source = ([UserMessage(content="Quoted from the parent conversation for this follow-up:\n"
+                               + state.fork_anchor.quote(state.messages))] if state.fork_anchor else [])
         breakdown = estimate_request_breakdown(
             system_prompt=system_prompt,
             conversation_summary=state.context_summary,
-            messages=active_messages,
+            messages=source + active_messages,
             tools=tools,
             project_rules_messages=rule_messages,
             project_memory_messages=memory_messages,
@@ -253,7 +255,7 @@ class ContextManager:
             skill_body_messages=body_messages,
         )
         return ContextSnapshot(
-            messages=rule_messages + memory_messages + catalog_messages + body_messages + summary + active_messages,
+            messages=rule_messages + memory_messages + catalog_messages + body_messages + summary + source + active_messages,
             system_prompt=system_prompt,
             estimated_tokens=breakdown.total_tokens,
             context_window_tokens=self.context_window_tokens,
