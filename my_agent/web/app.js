@@ -73,6 +73,11 @@ const elements = {
   historySummary: document.querySelector("#history-summary"),
   historySummaryText: document.querySelector("#history-summary-text"),
   rulesView: document.querySelector("#rules-view"),
+  projectMemory: document.querySelector("#project-memory"),
+  memoryControls: document.querySelector("#memory-controls"),
+  memoryList: document.querySelector("#memory-list"),
+  memoryForm: document.querySelector("#memory-form"),
+  memoryInput: document.querySelector("#memory-input"),
   skillsView: document.querySelector("#skills-view"),
   refreshSkills: document.querySelector("#refresh-skills"),
   loadedSkills: document.querySelector("#loaded-skills"),
@@ -134,6 +139,8 @@ const composerCommands = [
   { name: "/permissions", description: "选择权限策略", choices: permissionChoices, current: () => elements.permissionMenuTrigger.dataset.value, select: switchPermissionProfile },
   { name: "/sandbox", description: "选择命令沙箱", choices: sandboxChoices, current: () => elements.sandboxMenuTrigger.dataset.value, select: switchSandbox },
   { name: "/skills", description: "选择下轮 Skill", run: () => revealInspector(elements.skillsView) },
+  { name: "/memory", description: "管理项目记忆", method: "memory.list",
+    unavailable: "请重启服务以启用项目记忆", run: () => revealInspector(elements.memoryList) },
   { name: "/goal", description: "查看当前目标", run: () => revealInspector(elements.goalView) },
   { name: "/rules", description: "查看本轮项目规则", run: () => revealInspector(elements.rulesView) },
   { name: "/verify", description: "查看本轮验证记录", run: () => revealInspector(elements.verificationView) },
@@ -158,6 +165,69 @@ function closeCommandMenu() {
   elements.commandMenu.hidden = true;
   elements.commandChoices.hidden = true;
   elements.promptInput.removeAttribute("aria-activedescendant");
+}
+
+function memoryRow(note) {
+  const row = document.createElement("div");
+  row.className = "memory-row";
+  const body = document.createElement("p");
+  body.textContent = note.text;
+  const time = document.createElement("time");
+  time.dateTime = note.created_at;
+  time.textContent = formatTime(note.created_at);
+  const remove = document.createElement("button");
+  const cancel = document.createElement("button");
+  for (const button of [remove, cancel]) {
+    button.className = "text-button";
+    button.type = "button";
+  }
+  remove.textContent = "删除";
+  cancel.textContent = "取消";
+  cancel.hidden = true;
+  remove.onclick = () => {
+    if (!cancel.hidden) {
+      void changeMemory("memory.delete", { memory_id: note.memory_id });
+      return;
+    }
+    remove.textContent = "确认删除";
+    cancel.hidden = false;
+    cancel.focus();
+  };
+  cancel.onclick = () => {
+    remove.textContent = "删除";
+    cancel.hidden = true;
+    remove.focus();
+  };
+  row.append(body, time, remove, cancel);
+  return row;
+}
+
+let memoryRead = 0;
+async function refreshMemories() {
+  const read = ++memoryRead;
+  if (!elements.projectMemory.open) return;
+  try {
+    const { memories } = await rpc("memory.list");
+    if (read !== memoryRead) return;
+    elements.memoryList.replaceChildren(...memories.map(memoryRow));
+    if (!memories.length) elements.memoryList.textContent = "还没有项目记忆";
+  } catch (error) {
+    if (read === memoryRead) elements.memoryList.textContent = "读取项目记忆失败：" + error.message;
+  }
+}
+
+async function changeMemory(method, params) {
+  if (elements.memoryControls.disabled) return;
+  elements.memoryControls.disabled = true;
+  try {
+    await rpc(method, params);
+    if (method === "memory.add") elements.memoryInput.value = "";
+  } catch (error) {
+    showToast("未能确认操作结果：" + error.message);
+  } finally {
+    await refreshMemories();
+    elements.memoryControls.disabled = false;
+  }
 }
 
 function selectCommandOption(option) {
@@ -2707,6 +2777,12 @@ function bindUI() {
   elements.clearGoal.addEventListener("click", clearGoal);
   elements.refreshSkills.addEventListener("click", refreshSkills);
   elements.historySummary.addEventListener("toggle", refreshHistorySummary);
+  elements.projectMemory.addEventListener("toggle", refreshMemories);
+  elements.memoryForm.addEventListener("submit", event => {
+    event.preventDefault();
+    const text = elements.memoryInput.value.trim();
+    if (text) void changeMemory("memory.add", { text });
+  });
   for (const button of elements.approvalPanel.querySelectorAll("[data-approval]")) {
     button.addEventListener("click", () => resolveApproval(button.dataset.approval));
   }

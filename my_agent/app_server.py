@@ -29,6 +29,7 @@ from .protocol import (
     SwitchSandboxCommand,
 )
 from .rpc import RequestEnvelope, ResponseEnvelope
+from .project_memory import ProjectMemoryStore
 from .runtime import AgentRuntime
 from .sandbox import SANDBOX_PROFILES, get_sandbox_profile, sandbox_availability
 from .service import AgentService, ManualCompactionCancelled, ServiceSessionView
@@ -79,6 +80,7 @@ class AppServer:
         self.workspace = Path(workspace).expanduser().resolve()
         self.skill_settings = skill_settings or SkillSettings()
         self.session_store = session_store
+        self.project_memory = ProjectMemoryStore(session_store.database, self.workspace)
         self.agent_service = agent_service
         self._runtime_factory = runtime_factory
         self._models = tuple(models)
@@ -104,7 +106,7 @@ class AppServer:
             return self._handle_request(request)
         requests = RequestStore(self.session_store.database)
         try:
-            previous = requests.begin(request)
+            previous = requests.begin(request, scope=str(self.workspace) if request.method.startswith("memory.") else None)
             if previous is not None:
                 return previous
             response = self._handle_request(request)
@@ -184,6 +186,9 @@ class AppServer:
             "session.rename": self._rename_session,
             "model.list": self._list_models,
             "skills.list": self._list_skills,
+            "memory.list": self._list_memories,
+            "memory.add": self._add_memory,
+            "memory.delete": self._delete_memory,
             "provider.credential.set": self._set_provider_credential,
             "mode.list": self._list_modes,
             "permission.list": self._list_permission_profiles,
@@ -229,6 +234,19 @@ class AppServer:
     def _list_skills(self, params: dict[str, Any]) -> dict[str, Any]:
         self._check_params(params)
         return {"catalog": discover_skills(self.workspace, self.skill_settings).to_dict()}
+
+    def _list_memories(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._check_params(params)
+        return {"memories": [asdict(note) for note in self.project_memory.list()]}
+
+    def _add_memory(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._check_params(params, required={"text"})
+        return {"memory_id": self.project_memory.add(self._required_string(params, "text"))}
+
+    def _delete_memory(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._check_params(params, required={"memory_id"})
+        self.project_memory.delete(self._required_string(params, "memory_id"))
+        return {}
 
     def _create_session(self, params: dict[str, Any]) -> dict[str, Any]:
         self._check_params(

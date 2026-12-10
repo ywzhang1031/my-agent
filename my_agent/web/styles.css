@@ -639,6 +639,15 @@ textarea:disabled {
 }
 .rules-view[data-status="error"] { color: var(--danger); }
 
+#memory-controls { border: 0; padding: 0; margin: 10px 0 0; min-width: 0; font-size: 12px; }
+#memory-list { color: var(--muted); }
+.memory-row { padding: 7px 0; border-bottom: 1px solid var(--border); }
+.memory-row p { margin: 0 0 4px; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.memory-row time { margin-right: 6px; }
+#memory-form { display: grid; gap: 6px; margin-top: 12px; }
+#memory-input { width: 100%; padding: 6px; border: 1px solid var(--border-strong); border-radius: 4px; resize: vertical; }
+#memory-form button { justify-self: end; }
+
 .skills-section { padding: 14px; border-top: 1px solid var(--border); }
 .skills-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .skills-header .icon-button { width: 28px; height: 28px; flex: 0 0 28px; }

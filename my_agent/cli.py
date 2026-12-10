@@ -17,6 +17,7 @@ from .event_store import EventStore
 from .model_invoker import ModelInvoker
 from .modes import BUILD_MODE, COLLABORATION_MODES, CollaborationMode, get_mode
 from .permissions import PERMISSION_PROFILES, PermissionPolicy, get_permission_profile
+from .project_memory import ProjectMemoryStore
 from .providers.factory import (
     SUPPORTED_PROVIDER_IDS,
     ProviderConfig,
@@ -100,6 +101,7 @@ SLASH_COMMANDS = (
     SlashCommand("/context", "Show detailed context usage"),
     SlashCommand("/compact", "Summarize finished history with the model: /compact [focus]", edit_arguments=True),
     SlashCommand("/rules", "Show the latest turn's frozen project rules"),
+    SlashCommand("/memory", "List, save or delete a project memory"),
     SlashCommand("/skills", "Choose skills for the next turn; list sources and validation issues"),
     SlashCommand("/verification", "Show committed changes and validation evidence"),
     SlashCommand("/model", "Choose the model"),
@@ -145,6 +147,12 @@ def build_parser() -> argparse.ArgumentParser:
     migrate = subparsers.add_parser("migrate", help="Back up and migrate stopped legacy session storage to SQLite.")
     migrate.add_argument("--sessions-dir", required=True)
 
+    memory = subparsers.add_parser("memory", help="Manage workspace memories without starting a session.")
+    memory.add_argument("--workspace", default=".")
+    memory.add_argument("--sessions-dir")
+    memory.add_argument("action", choices=("list", "add", "delete"), nargs="?", default="list")
+    memory.add_argument("value", nargs="?", help="Note text or memory ID.")
+
     ask = subparsers.add_parser("ask", help="Run one persisted conversation turn.")
     _add_runtime_options(ask)
     ask.add_argument("prompt", nargs="*", help="Task for the agent. Reads stdin if omitted.")
@@ -188,6 +196,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "migrate":
             from .migration import migrate_sessions
             print(json.dumps(migrate_sessions(args.sessions_dir), ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "memory":
+            workspace = Workspace(args.workspace)
+            store = _session_store(args, workspace)
+            _manage_memory(ProjectMemoryStore(store.database, workspace.root), args.action, args.value)
             return 0
         args.runtime_config = load_runtime_config(args.config, args.credentials)
         if args.command in {"ask", "chat", "resume"}:
@@ -367,6 +380,8 @@ def _run_resume(args: argparse.Namespace) -> int:
     requested_workspace = Workspace(args.workspace)
     store = _session_store(args, requested_workspace)
     state = store.load(args.session_id)
+    if Path(state.workspace).resolve() != requested_workspace.root:
+        raise ValueError("session belongs to a different workspace; use its original --workspace")
     return _chat(args, store, state)
 
 
@@ -860,6 +875,13 @@ def _chat(args: argparse.Namespace, store: SessionStore, state: SessionState) ->
                 if user_input == "/rules":
                     _print_project_rules(service.inspect_context(state.session_id))
                     continue
+                if user_input.split(maxsplit=1)[0] == "/memory":
+                    _, *parts = user_input.split(maxsplit=2)
+                    try:
+                        _manage_memory(ProjectMemoryStore(store.database, workspace.root), *parts, editor=editor)
+                    except (ValueError, OSError, StorageError) as exc:
+                        print(f"Memory: {exc}")
+                    continue
                 if user_input == "/skills" or user_input.startswith("/skills "):
                     catalog = discover_skills(workspace.root, args.runtime_config.skills)
                     _print_skill_catalog(catalog)
@@ -1010,6 +1032,45 @@ def _chat(args: argparse.Namespace, store: SessionStore, state: SessionState) ->
                 )
     finally:
         service.close()
+
+
+def _manage_memory(store: ProjectMemoryStore, action: str = "", value: str | None = None,
+                   *, editor: LineEditor | None = None) -> None:
+    notes = store.list()
+    if action in ("", "list"):
+        if value is not None:
+            raise ValueError("list takes no argument")
+        print(f"Project memories: {store.workspace}")
+        for note in notes:
+            print(f"  {note.memory_id}  {note.created_at}\n    {note.text}")
+        if not notes:
+            print("  (none)")
+        if action or not editor or not editor.supports_interactive_selection:
+            return
+        choice = editor.select("memory> ", [SelectionOption("add", "Save a new note")] + [
+            SelectionOption(note.memory_id, f"Delete: {note.text}") for note in notes
+        ])
+        if not choice:
+            return
+        action, value = ("add", None) if choice == "add" else ("delete", choice)
+    try:
+        if action == "add":
+            body = value if value is not None else input("Note: ")
+            print(body)
+            if input("Save this project memory? [y/N] ").strip().lower() == "y":
+                print(f"Saved: {store.add(body)}")
+        elif action == "delete":
+            note = next((note for note in notes if note.memory_id == value), None)
+            if not note:
+                raise ValueError("memory not found in this workspace")
+            print(note.text)
+            if input("Delete this project memory? [y/N] ").strip().lower() == "y":
+                store.delete(note.memory_id)
+                print("Deleted.")
+        else:
+            raise ValueError("usage: /memory [list | add <text> | delete <memory_id>]")
+    except (EOFError, KeyboardInterrupt):
+        print("Cancelled.")
 
 
 def _approve_and_execute_plan(

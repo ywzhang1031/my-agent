@@ -12,6 +12,7 @@ MUTATING_METHODS = frozenset({
     "turn.abort", "turn.interrupt", "plan.execute", "plan.revise", "goal.clear",
     "model.switch", "mode.switch", "permission.switch", "sandbox.switch",
     "approval.resolve", "provider.credential.set", "context.compact", "context.compact.cancel",
+    "memory.add", "memory.delete",
 })
 
 
@@ -19,9 +20,10 @@ class RequestStore:
     def __init__(self, database: Database) -> None:
         self.database = database
 
-    def begin(self, request: RequestEnvelope) -> ResponseEnvelope | None:
+    def begin(self, request: RequestEnvelope, *, scope: str | None = None) -> ResponseEnvelope | None:
         # Persist only the digest, never raw params (which may contain an API key).
-        canonical = json.dumps([request.method, request.params], sort_keys=True, separators=(",", ":"))
+        identity = [request.method, request.params] if scope is None else [scope, request.method, request.params]
+        canonical = json.dumps(identity, sort_keys=True, separators=(",", ":"))
         fingerprint = hashlib.sha256(canonical.encode()).hexdigest()
         with self.database.transaction() as connection:
             row = connection.execute(

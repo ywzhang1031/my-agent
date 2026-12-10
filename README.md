@@ -348,6 +348,8 @@ REPL 支持这些本地命令：
 - `/tools`：列出可用工具
 - `/context`：查看估算的 context 使用量和 compaction 状态
 - `/compact [重点]`：会话空闲时让当前模型压缩已完成的历史，例如 `/compact 保留 RPC 兼容性决定和未验证项`。Web 输入框也支持；它不是普通对话，不会启动新 turn。
+- `/memory`：管理当前工作区的项目记忆。CLI 可用菜单或 `/memory list`、`/memory add 正文`、`/memory delete ID`；Web 在侧栏「项目记忆」查看原文、保存或确认删除。也可在不创建聊天、不配置模型的情况下运行 `.venv/bin/python cli.py memory --workspace . add "提交前运行离线测试"`，把 `add "…"` 换成 `list` 或 `delete ID` 即可查看或删除。
+- 记忆保存在会话 SQLite 库中，按工作区绝对路径（解析符号链接后）隔离，共用 `--sessions-dir` 也不共享记忆。每个工作区最多 8 条，每条最多 240 个字符；超限时拒绝保存，不替换旧条目。本版仅管理清单，不注入模型上下文。不要存凭据；删除是从清单移除，不会擦除 shell 历史或历史备份。
 - `/rules`：查看最近 turn 使用的项目规则快照来源、状态与 SHA-256
 - `/skills`：查看目录、来源和最近 turn 的加载记录，上下选择后 Enter 切换下一轮的手动选择；`/skills <name>` 同样可选，`/skills --clear` 清空
 - `/verification`：查看本轮已提交的修改与验证证据，不等于任务验收
