@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .rules import ProjectRules
+from .project_memory import ProjectMemory
 from .skills import TurnSkills
 
 
@@ -12,6 +13,7 @@ class UserMessage:
     content: str
     project_rules: ProjectRules | None = None
     skills: TurnSkills | None = None
+    project_memories: tuple[ProjectMemory, ...] = ()
 
 
 @dataclass(frozen=True)

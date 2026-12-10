@@ -295,6 +295,7 @@ def render_context_usage(
         ("System prompt", breakdown.system_prompt_tokens, "90"),
         ("Tool definitions", breakdown.tool_definition_tokens, "35"),
         ("Project rules", breakdown.project_rules_tokens, "32"),
+        ("Project memory", breakdown.project_memory_tokens, "34"),
         ("Skill catalog", breakdown.skill_catalog_tokens, "35"),
         ("Loaded skills", breakdown.skill_body_tokens, "36"),
         ("Conversation summary", breakdown.summary_tokens, "36"),
@@ -325,6 +326,9 @@ def render_context_usage(
             f"{snapshot.summarized_messages} summarized",
         ]
     )
+    if snapshot.project_memories:
+        lines.append("  Project memory (turn snapshot):")
+        lines.extend(f"    - {note.text}" for note in snapshot.project_memories)
     return "\n".join(lines)
 
 

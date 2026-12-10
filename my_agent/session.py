@@ -13,6 +13,7 @@ from .attempt_store import AttemptStore
 from .goals import GoalState, goal_from_dict
 from .messages import AssistantMessage, Message, ToolCall, ToolResultMessage, UserMessage
 from .output_checkpoint import OutputCheckpoint
+from .project_memory import ProjectMemory
 from .rules import ProjectRules, rules_from_dict
 from .skills import TurnSkills, skills_from_dict
 from .modes import BUILD_MODE
@@ -86,6 +87,10 @@ class SessionState:
             if isinstance(message, UserMessage):
                 return message.skills
         return None
+
+    def current_project_memories(self) -> tuple[ProjectMemory, ...]:
+        return next((message.project_memories for message in reversed(self.messages)
+                     if isinstance(message, UserMessage)), ())
 
     @property
     def trace_path(self) -> Path:
@@ -297,6 +302,8 @@ def message_to_dict(message: Message) -> dict[str, Any]:
             payload["project_rules"] = message.project_rules.to_dict()
         if message.skills is not None:
             payload["skills"] = message.skills.to_dict()
+        if message.project_memories:
+            payload["project_memories"] = [asdict(note) for note in message.project_memories]
         return payload
     if isinstance(message, AssistantMessage):
         return {
@@ -323,6 +330,7 @@ def message_from_dict(data: dict[str, Any]) -> Message:
             content=data.get("content", ""),
             project_rules=rules_from_dict(data.get("project_rules")),
             skills=skills_from_dict(data.get("skills")),
+            project_memories=tuple(ProjectMemory(**note) for note in data.get("project_memories", ())),
         )
     if role == "assistant":
         return AssistantMessage(

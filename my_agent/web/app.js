@@ -1342,6 +1342,7 @@ function renderContext(context) {
     ["System prompt", breakdown.system_prompt_tokens, "#70787c"],
     ["Tool definitions", breakdown.tool_definition_tokens, "#286f9e"],
     ["Project rules", breakdown.project_rules_tokens, "#7556a8"],
+    ["Project memory", breakdown.project_memory_tokens, "#368486"],
     ["Skill catalog", breakdown.skill_catalog_tokens, "#336e87"],
     ["Loaded skills", breakdown.skill_body_tokens, "#986a14"],
     ["Conversation summary", breakdown.summary_tokens, "#9a6500"],
@@ -1364,6 +1365,8 @@ function renderContext(context) {
     fragment.append(row);
   }
   elements.contextBreakdown.replaceChildren(fragment);
+  document.querySelector("#memory-snapshot").textContent =
+    (context.project_memories || []).map(note => note.text).join("\n") || "本轮没有注入项目记忆";
   elements.contextMeta.textContent = [
     `Input budget ${formatTokens(context.input_budget)}`,
     `Reserved output ${formatTokens(context.reserve_output_tokens)}`,

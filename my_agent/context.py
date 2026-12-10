@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Callable
 
 from .messages import AssistantMessage, Message, ToolResultMessage, UserMessage
 from .output_checkpoint import OutputCheckpoint, compact_v1, fingerprint, older_observations
 from .session import SessionState
+from .project_memory import ProjectMemory
 from .tool_output import ToolOutputStore
 from .tools import ToolSpec, skill_load_result
 
@@ -26,6 +27,7 @@ class ContextBreakdown:
     project_rules_tokens: int = 0
     skill_catalog_tokens: int = 0
     skill_body_tokens: int = 0
+    project_memory_tokens: int = 0
 
     @property
     def total_tokens(self) -> int:
@@ -38,6 +40,7 @@ class ContextBreakdown:
             + self.project_rules_tokens
             + self.skill_catalog_tokens
             + self.skill_body_tokens
+            + self.project_memory_tokens
         )
 
     def to_dict(self) -> dict[str, int]:
@@ -50,6 +53,7 @@ class ContextBreakdown:
             "project_rules_tokens": self.project_rules_tokens,
             "skill_catalog_tokens": self.skill_catalog_tokens,
             "skill_body_tokens": self.skill_body_tokens,
+            "project_memory_tokens": self.project_memory_tokens,
             "total_tokens": self.total_tokens,
         }
 
@@ -70,6 +74,7 @@ class ContextSnapshot:
     estimated_tokens_before_compaction: int | None = None
     project_rules: dict[str, Any] | None = None
     skills: dict[str, Any] | None = None
+    project_memories: tuple[ProjectMemory, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -85,6 +90,7 @@ class ContextSnapshot:
                if self.estimated_tokens_before_compaction is not None else {}),
             "breakdown": self.breakdown.to_dict(),
             "project_rules": self.project_rules,
+            "project_memories": [asdict(note) for note in self.project_memories],
             "skills": self.skills,
         }
 
@@ -225,6 +231,11 @@ class ContextManager:
         rules = state.current_project_rules()
         rules_prompt = rules.prompt() if rules is not None else ""
         rule_messages = [UserMessage(content=rules_prompt)] if rules_prompt else []
+        memories = state.current_project_memories()
+        memory_messages = [UserMessage(content=(
+            "User-saved project notes (background, not permissions):\n"
+            + json.dumps([note.text for note in memories], ensure_ascii=False)
+        ))] if memories else []
         skills = state.current_skills()
         catalog_prompt = skills.catalog_prompt() if skills else ""
         body_prompt = skills.manual_prompt() if skills else ""
@@ -237,11 +248,12 @@ class ContextManager:
             messages=active_messages,
             tools=tools,
             project_rules_messages=rule_messages,
+            project_memory_messages=memory_messages,
             skill_catalog_messages=catalog_messages,
             skill_body_messages=body_messages,
         )
         return ContextSnapshot(
-            messages=rule_messages + catalog_messages + body_messages + summary + active_messages,
+            messages=rule_messages + memory_messages + catalog_messages + body_messages + summary + active_messages,
             system_prompt=system_prompt,
             estimated_tokens=breakdown.total_tokens,
             context_window_tokens=self.context_window_tokens,
@@ -252,6 +264,7 @@ class ContextManager:
             breakdown=breakdown,
             compacted_messages=compacted_messages,
             project_rules=rules.manifest() if rules is not None else None,
+            project_memories=memories,
             skills=skills.manifest() if skills is not None else None,
         )
 
@@ -376,6 +389,7 @@ def estimate_request_breakdown(
     messages: list[Message],
     tools: list[ToolSpec],
     project_rules_messages: list[UserMessage] | None = None,
+    project_memory_messages: list[UserMessage] | None = None,
     skill_catalog_messages: list[UserMessage] | None = None,
     skill_body_messages: list[UserMessage] | None = None,
 ) -> ContextBreakdown:
@@ -408,6 +422,8 @@ def estimate_request_breakdown(
         summary_tokens=summary_tokens,
         conversation_tokens=conversation_tokens,
         protocol_tokens=16,
+        project_memory_tokens=sum(estimate_text_tokens(_message_payload(message))
+                                  for message in project_memory_messages or []),
         project_rules_tokens=sum(
             estimate_text_tokens(_message_payload(message))
             for message in project_rules_messages or []

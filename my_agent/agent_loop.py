@@ -36,6 +36,8 @@ from .tools import ToolContext, ToolRegistry, ToolResult, skill_load_result
 from .tool_output import ToolOutputStore
 from .trace import TraceRecorder
 from .rules import load_project_rules
+from .project_memory import ProjectMemoryStore
+from .database import Database
 from .skills import SkillSettings, TurnSkills, discover_skills, validate_skill_names
 from .workspace import Workspace
 
@@ -141,7 +143,9 @@ class AgentLoop:
                 turn_skills.error = str(exc)
         elif selected_skills:
             raise ValueError("This runtime does not support skill loading")
-        state.messages.append(UserMessage(content=user_input, project_rules=rules, skills=turn_skills))
+        memories = ProjectMemoryStore(Database(state.session_dir.parent), self.workspace.root).list()
+        state.messages.append(UserMessage(content=user_input, project_rules=rules, skills=turn_skills,
+                                          project_memories=tuple(memories)))
         state.pending_turn = PendingTurn(
             turn_id=f"{state.session_id}:{turn_number}",
             task=user_input,

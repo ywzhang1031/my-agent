@@ -15,6 +15,7 @@ from my_agent.event_store import EventStore
 from my_agent.messages import AssistantMessage, ToolCall, UserMessage
 from my_agent.model_invoker import ModelInvoker, RetryPolicy
 from my_agent.permissions import PermissionPolicy
+from my_agent.project_memory import ProjectMemoryStore
 from my_agent.protocol import AbortTurnCommand, StartTurnCommand, TurnCompletedEvent, TurnFailedEvent, TurnStartedEvent, event_from_dict, event_to_dict
 from my_agent.provider import ModelMetadata, ModelResponse, ScriptedProviderAdapter, StopReason
 from my_agent.rules import MAX_RULE_BYTES, load_project_rules
@@ -78,6 +79,40 @@ class ProjectRulesTests(unittest.TestCase):
         self.path.write_bytes(b"x" * (MAX_RULE_BYTES + 1))
         self.assertEqual(load_project_rules(self.root).status, "error")
         self.assertEqual(load_project_rules(self.root).content, "")
+
+    def test_project_memory_is_frozen_across_reopen_and_retry_not_future_turns(self):
+        notes = ProjectMemoryStore(self.store.database, self.root)
+        note_id = notes.add("offline verification")
+        loop, first = self.loop([RuntimeError("offline failure")])
+        with self.assertRaisesRegex(RuntimeError, "offline failure"):
+            loop.run_turn(self.state, "first task")
+        self.store.save(self.state)
+        notes.delete(note_id)
+        self.state = self.store.load(self.state.session_id)
+        loop, provider = self.loop([response(), response()])
+        loop.retry_turn(self.state)
+        self.assertEqual(first.requests[0].messages, provider.requests[0].messages)
+        self.assertIn("offline verification", provider.requests[0].messages[0].content)
+        snapshot = loop.inspect_context(self.state)
+        self.assertEqual(snapshot.project_memories[0].memory_id, note_id)
+        self.assertGreater(snapshot.breakdown.project_memory_tokens, 0)
+        self.assertEqual(snapshot.estimated_tokens, estimate_request_tokens(snapshot.system_prompt, snapshot.messages, []))
+        loop.run_turn(self.state, "next task")
+        self.assertEqual(loop.inspect_context(self.state).breakdown.project_memory_tokens, 0)
+        self.assertFalse(any("offline verification" in m.content for m in provider.requests[1].messages))
+
+    def test_project_memory_crosses_sessions_not_workspaces(self):
+        ProjectMemoryStore(self.store.database, self.root).add("shared workspace note")
+        other = self.root / "other"
+        other.mkdir()
+        for root in (self.root, self.root, other):
+            state = self.store.create(root)
+            loop, provider = self.loop([response()])
+            loop.workspace = Workspace(root)
+            loop.run_turn(state, "new task")
+            request = provider.requests[0]
+            self.assertNotIn("shared workspace note", request.system_prompt)
+            self.assertEqual(sum("shared workspace note" in m.content for m in request.messages), int(root == self.root))
 
     def test_rejects_symlink_directory_fifo_invalid_encoding_and_unreadable_file(self):
         target = self.root / "secret.txt"
