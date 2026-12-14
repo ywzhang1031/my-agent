@@ -256,21 +256,14 @@ class AppServer:
             raise ValueError("a side chat cannot have another side chat")
         return parent
 
-    def _side_id(self, parent_id: str, anchor: ForkAnchor | None) -> str | None:
-        with self.session_store.database.transaction() as db:
-            row = db.execute("""SELECT session_id FROM sessions WHERE json_extract(data, '$.parent_session_id')=?
-                AND json_extract(data, '$.fork_anchor.message_index') IS ?
-                AND json_extract(data, '$.fork_anchor.start') IS ? AND json_extract(data, '$.fork_anchor.length') IS ?""",
-                (parent_id, anchor.message_index if anchor else None, anchor.start if anchor else None,
-                 anchor.length if anchor else None)).fetchone()
-        return row[0] if row else None
-
     def _inspect_side(self, params: dict[str, Any]) -> dict[str, Any]:
-        self._check_params(params, required={"session_id"}, optional={"anchor"})
+        self._check_params(params, required={"session_id", "anchor"})
         parent = self._side_source(self._required_string(params, "session_id"))
         anchor = ForkAnchor.parse(params.get("anchor"))
-        return {"side_session_id": self._side_id(parent.session_id, anchor), "through": parent.fork_boundary(anchor),
-                "quote": anchor.quote(parent.messages) if anchor else "", "mode_id": parent.mode_id,
+        if anchor is None:
+            raise ValueError("missing side chat anchor")
+        return {"through": parent.fork_boundary(anchor), "end_offset": anchor.start + anchor.length,
+                "quote": anchor.quote(parent.messages), "mode_id": parent.mode_id,
                 "provider_id": parent.provider_id, "model_id": parent.model_id}
 
     def _create_session(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -316,8 +309,6 @@ class AppServer:
                 parent = self._side_source(self._required_string(params, "parent_session_id"))
                 if "through" not in params:
                     raise ValueError("missing fork boundary")
-                if (existing := self._side_id(parent.session_id, anchor)) is not None:
-                    raise _RpcCallError("side_exists", "Side chat already exists", data={"session_id": existing})
             state = self.session_store.create(self.workspace, parent=parent, through=params.get("through", 0), anchor=anchor)
             if title is not None:
                 state.title = title

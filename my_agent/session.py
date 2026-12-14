@@ -63,7 +63,7 @@ class ForkAnchor:
             return None
         if not isinstance(raw, dict) or set(raw) != {"message_index", "start", "length"} or any(
             type(v) is not int or v < 0 for v in raw.values()
-        ) or not 1 <= raw["length"] <= 240:
+        ) or raw["length"] == 0:
             raise ValueError("invalid side chat anchor")
         return cls(**raw)
 
@@ -104,13 +104,12 @@ class SessionState:
     fork_message_count: int = 0
     fork_anchor: ForkAnchor | None = None
 
-    def fork_boundary(self, anchor: ForkAnchor | None) -> int:
-        end = self.finished_message_count()
-        if not anchor:
-            return end
-        anchor.quote(self.messages[:end])
-        return next((i for i in range(anchor.message_index + 1, end)
-                     if isinstance(self.messages[i], UserMessage)), end)
+    def fork_boundary(self, anchor: ForkAnchor) -> int:
+        if anchor.message_index >= self.finished_message_count():
+            raise ValueError("cannot fork an unfinished turn")
+        if not anchor.quote(self.messages).strip():
+            raise ValueError("select nonempty message text")
+        return anchor.message_index + 1
 
     def finished_message_count(self) -> int:
         return self.pending_turn.message_start if self.pending_turn else len(self.messages)
@@ -159,7 +158,6 @@ class SessionSummary:
     updated_at: str
     message_count: int
     parent_session_id: str | None = None
-
     fork_anchor: ForkAnchor | None = None
 
 
@@ -173,13 +171,8 @@ class SessionStore:
         if parent is not None:
             if parent.workspace != str(Path(workspace).resolve()) or parent.parent_session_id:
                 raise ValueError("side chat requires a main session in the same workspace")
-            end = parent.finished_message_count()
-            if anchor and through != parent.fork_boundary(anchor):
-                raise ValueError("fork boundary does not match the source turn")
-            if type(through) is not int or not 0 <= through <= end or (
-                through < end and not isinstance(parent.messages[through], UserMessage)
-            ):
-                raise ValueError("fork boundary must be the end of a finished turn")
+            if anchor is None or type(through) is not int or through != parent.fork_boundary(anchor):
+                raise ValueError("fork boundary must match the selected message")
         self.root.mkdir(parents=True, exist_ok=True)
         while True:
             session_id = f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
@@ -198,13 +191,17 @@ class SessionStore:
             created_at=now,
             updated_at=now,
         )
-        if parent is not None:
+        if parent is not None and anchor is not None:
             state.parent_session_id = parent.session_id
             state.fork_message_count = through
             state.fork_anchor = anchor
-            state.messages = copy.deepcopy(parent.messages[:through])
-            # A later compaction may cover turns past the fork. Never import that future history.
-            if parent.summarized_message_count <= through:
+            state.messages = copy.deepcopy(parent.messages[:anchor.message_index])
+            # Do not inherit hidden reasoning, provider state or pending calls from the cut message.
+            source = parent.messages[anchor.message_index]
+            prefix = source.content[:anchor.start + anchor.length]
+            state.messages.append(UserMessage(prefix) if isinstance(source, UserMessage) else AssistantMessage(prefix))
+            # A summary covering even the selected message could reveal its suffix.
+            if parent.summarized_message_count <= anchor.message_index:
                 state.context_summary = parent.context_summary
                 state.summarized_message_count = parent.summarized_message_count
         self.save(state)

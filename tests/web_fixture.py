@@ -39,6 +39,17 @@ def main():
 
     class FixtureAdapter(ScriptedProviderAdapter):
         def stream_once(self, request, cancel_event=None):
+            if request.messages[-1].content == "Compare alpha and beta, then discuss gamma":
+                self._replies.insert(0, ModelResponse.from_parts(
+                    text="先比较 alpha 和 beta。\n\n𠮷：**beta** 的 `成本` 更低，但需要验证吞吐量。",
+                    metadata=ModelMetadata(provider_id="scripted", model_id=self.profile.model_id)))
+            if request.messages[-1].content == "成本是怎么算的？":
+                contents = [m.content for m in request.messages]
+                clean = (any(c.endswith("**beta** 的 `成本") for c in contents)
+                         and not any("吞吐量" in c or "later parent message" in c for c in contents))
+                self._replies.insert(0, ModelResponse.from_parts(
+                    text="只继承到选区末尾。" if clean else "wrong fork",
+                    metadata=ModelMetadata(provider_id="scripted", model_id=self.profile.model_id)))
             if request.messages[-1].content == "parent while side running":
                 clean = not any("side-only probe" in m.content or "Quoted from the parent" in m.content
                                 for m in request.messages)
@@ -48,6 +59,7 @@ def main():
                 contents = [m.content for m in request.messages]
                 result = (self.profile.model_id == "side-model" and "Compare alpha and beta" in contents
                           and any(c.endswith("follow-up:\nbeta") for c in contents)
+                          and not any("gamma" in c or "吞吐量" in c for c in contents)
                           and "later parent message" not in contents)
                 self._replies.insert(0, ModelResponse.from_parts(text="fork verified" if result else "wrong fork",
                     metadata=ModelMetadata(provider_id="scripted", model_id=self.profile.model_id)))

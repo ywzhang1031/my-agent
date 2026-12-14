@@ -185,10 +185,8 @@
           <button class="icon-button inspector-close" id="inspector-close" type="button" title="关闭" aria-label="关闭">×</button>
         </div>
         <div id="side-panel" hidden>
-          <details id="side-threads" hidden>
-            <summary>已有追问</summary>
-            <div></div>
-          </details>
+          <nav id="side-threads" aria-label="侧边对话"></nav>
+          <p id="side-empty" hidden>暂无侧边对话</p>
           <div id="side-frame"></div>
         </div>
         <div id="context-panel">
@@ -290,6 +288,7 @@
       </button>
     </div>
     <div class="backdrop" id="backdrop" hidden></div>
+    <button id="ask-selection" type="button" hidden>在侧边聊天中提问</button>
     <div class="toast" id="toast" role="status" hidden></div>
   </body>
 </html>

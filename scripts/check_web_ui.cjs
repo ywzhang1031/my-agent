@@ -435,18 +435,27 @@ const { chromium } = require('playwright');
     await page.reload();
     await page.waitForFunction(() => selectedSessionID() && !elements.promptInput.disabled);
     await page.locator('#new-session').click();
-    await prompt.fill('Compare alpha and beta');
+    await prompt.fill('Compare alpha and beta, then discuss gamma');
     await prompt.press('Enter');
     await page.waitForFunction(() => state.selectedSession?.message_count === 2);
     const parentID = await page.evaluate(() => selectedSessionID());
     const origin = page.locator('[data-message-index="0"]');
-    await origin.locator('.message-body').evaluate(el => {
+    const drag = await origin.locator('.message-body').evaluate(el => {
       const range = document.createRange();
       range.setStart(el.firstChild, 18); range.setEnd(el.firstChild, 22);
-      getSelection().removeAllRanges(); getSelection().addRange(range);
+      const rect = range.getBoundingClientRect();
+      return {left: rect.left, right: rect.right, y: rect.top + rect.height / 2};
     });
+    await page.mouse.move(drag.left, drag.y);
+    await page.mouse.down();
+    await page.mouse.move(drag.right, drag.y, {steps: 8});
+    await page.mouse.up();
     const beforeSide = requests.length;
-    await origin.getByRole('button', {name:'追问'}).click();
+    const ask = page.getByRole('button', { name: '在侧边聊天中提问' });
+    await ask.waitFor();
+    assert.equal(await page.evaluate(() => getSelection().toString()), 'beta');
+    await page.screenshot({ path: path.join(out, 'selection-popup.png') });
+    await ask.click();
     const side = page.frameLocator('iframe[title="独立侧聊"]');
     await side.getByRole('button', {name:'回到原文'}).waitFor();
     assert.equal(await side.locator('.fork-origin blockquote').innerText(), 'beta');
@@ -477,19 +486,64 @@ const { chromium } = require('playwright');
       (await rpc('session.list')).sessions.find(s => s.parent_session_id === id).session_id, parentID);
     assert.notEqual(parentID, sideID);
     await side.getByRole('button', {name:'回到原文'}).click();
-    await page.waitForFunction(() => getSelection().toString() === 'beta');
+    await page.waitForFunction(() => CSS.highlights.get('source-pulse')?.values().next().value?.toString() === 'beta');
     await page.screenshot({ path: path.join(out, 'side-follow-up.png') });
     await page.reload();
     await page.waitForFunction(id => selectedSessionID() === id, parentID);
     await origin.getByRole('button', {name:/↳ side-only probe/}).click();
     await side.getByText('fork verified', {exact:true}).waitFor();
     assert.equal(await side.locator('#model-menu-value').innerText(), 'side-model');
+    // The same text supports a second, independent conversation.
+    await origin.locator('.message-body').evaluate(el => {
+      getSelection().setBaseAndExtent(el.firstChild, 18, el.firstChild, 22);
+    });
+    await ask.click();
+    await side.getByText('beta', {exact:true}).waitFor();
+    await page.waitForFunction(() => document.querySelector('#side-frame iframe').contentWindow.location.search.indexOf('session=') < 0);
+    await side.locator('#prompt-input').fill('有没有其他选择？');
+    await side.locator('#send-prompt').click();
+    await side.getByText('Offline fixture response', {exact:true}).waitFor();
+    assert(!await side.getByText('fork verified', {exact:true}).count());
+    // Repeated text, non-BMP characters and a selection spanning Markdown nodes.
+    const answer = page.locator('[data-message-index="1"] .message-body');
+    await answer.evaluate(el => {
+      getSelection().setBaseAndExtent(el.querySelector('strong').firstChild, 0, el.querySelector('code').firstChild, 2);
+    });
+    await ask.click();
+    await side.getByText('beta 的 成本', {exact:true}).waitFor();
+    await side.locator('#prompt-input').fill('成本是怎么算的？');
+    await side.locator('#send-prompt').click();
+    await side.getByText('只继承到选区末尾。', {exact:true}).waitFor();
+    await page.reload();
+    await page.waitForFunction(id => selectedSessionID() === id, parentID);
+    await page.locator('#dock-chat').click();
+    const threads = page.locator('#side-threads');
+    assert.equal(await threads.locator('button').count(), 3);
+    await threads.getByText('成本是怎么算的？', {exact: true}).click();
+    await page.waitForFunction(() => {
+      const r = CSS.highlights.get('source-pulse')?.values().next().value;
+      return r?.toString() === 'beta 的 成本' && r.startContainer.parentElement.tagName === 'STRONG';
+    });
+    await side.getByText('只继承到选区末尾。', {exact:true}).waitFor();
+    await page.screenshot({ path: path.join(out, 'linked-side-chats.png') });
+    await page.waitForFunction(() => !CSS.highlights.has('source-pulse'));
+    // Move the source out of view, without changing the forked transcript.
+    await page.setViewportSize({ width: 1440, height: 420 });
+    await page.locator('#conversation').evaluate(el => el.scrollTo({top:el.scrollHeight, behavior:'instant'}));
+    assert((await origin.boundingBox()).y < 0);
+    await threads.getByText('side-only probe', {exact:true}).click();
+    assert((await origin.boundingBox()).y >= 0);
+    assert(await page.evaluate(() => CSS.highlights.get('source-pulse').priority > CSS.highlights.get('side-links').priority));
+    await side.getByText('fork verified', {exact:true}).waitFor();
+    assert.equal(await threads.locator('[aria-pressed="true"]').getAttribute('data-session-id'), sideID);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.locator('#side-toggle').click();
     await side.getByText('fork verified', {exact:true}).waitFor();
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await page.screenshot({ path: path.join(out, 'mobile-side-follow-up.png') });
-    await page.locator('#inspector-close').click();
+    await side.getByRole('button', { name: '回到原文' }).click();
+    await page.waitForFunction(() => !document.body.classList.contains('inspector-open') &&
+      CSS.highlights.get('source-pulse')?.values().next().value?.toString() === 'beta');
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({ passed: true, realModelCalls: 0, checks: ['draft', 'double-send', 'title', 'reload', 'same-id-retry', 'verification', 'project-rules', 'project-memory', 'skill-catalog', 'manual-skill', 'model-skill', 'skill-expiry', 'mobile', 'focused-compact', 'legacy-compact-guard', 'slash-status', 'slash-settings', 'persisted-compact-summary', 'cross-tab-compaction', 'scoped-compaction-cancel', 'linked-side-chat'], screenshots: out }));
   } catch (error) {

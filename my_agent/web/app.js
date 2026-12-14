@@ -4,15 +4,18 @@ const bootstrap = window.__MY_AGENT__;
 const sideClient = location.pathname === "/side";
 const sideParams = new URLSearchParams(location.search);
 const sideParent = sideClient ? sideParams.get("parent") : null;
-const sourceAnchor = sideClient && sideParams.has("message_index") ? Object.fromEntries(
+let sourceAnchor = sideClient && sideParams.has("message_index") ? Object.fromEntries(
   ["message_index", "start", "length"].map(key => [key, Number(sideParams.get(key))])
 ) : null;
 document.body.classList.toggle("side-client", sideClient);
 let forkBoundary = null;
 let dockParent = null;
 let dockAnchor = null;
+let dockSession = null;
 let sourceQuote = "";
 const sourceTexts = new WeakMap();
+// Each rendered text node points back to its exact UTF-16 position in the source.
+const sourceOffsets = new WeakMap();
 
 const elements = {
   body: document.body,
@@ -179,94 +182,206 @@ function revealInspector(target) {
   target.scrollIntoView({ block: "nearest" });
 }
 
-function setDockView(chat, anchor = dockAnchor) {
-  const sessionID = selectedSessionID();
-  if (chat && (sideClient || !sessionID || elements.dockChat.disabled)) return;
-  const host = document.querySelector("#side-frame");
-  if (chat && (!host.firstElementChild || anchorKey(anchor) !== anchorKey(dockAnchor))) {
+function sideThreads() {
+  const parent = selectedSessionID();
+  return parent ? state.sessions.filter(s => s.parent_session_id === parent) : [];
+}
+
+function openSide(anchor, sessionID = null) {
+  if (sideClient || elements.dockChat.disabled) return;
+  if (!sessionID || sessionID !== dockSession) {
     const frame = document.createElement("iframe");
     frame.title = "独立侧聊";
-    frame.src = "/side?" + new URLSearchParams({ parent: sessionID, ...anchor });
-    host.replaceChildren(frame);
-    dockParent = sessionID;
+    frame.dataset.quote = sourceRange(anchor)?.toString() || "";
+    dockParent = selectedSessionID();
     dockAnchor = anchor;
-    renderSideThreads();
+    dockSession = sessionID;
+    const params = new URLSearchParams({ parent: dockParent, ...anchor });
+    if (sessionID) params.set("session", sessionID);
+    frame.src = "/side?" + params;
+    document.querySelector("#side-frame").replaceChildren(frame);
   }
+  setDockView(true);
+  if (anchor) jumpToSource(anchor);
+}
+
+function setDockView(chat) {
+  if (chat && elements.dockChat.disabled) return;
   elements.sidePanel.hidden = !chat;
   elements.contextPanel.hidden = chat;
   elements.body.classList.toggle("side-open", chat);
   elements.dockChat.setAttribute("aria-pressed", String(chat));
   elements.dockContext.setAttribute("aria-pressed", String(!chat));
   elements.sideToggle.setAttribute("aria-expanded", String(chat));
-  if (chat && elements.inspectorToggle.getClientRects().length) openOverlay("inspector-open");
+  if (chat) {
+    renderSideThreads();
+    if (elements.inspectorToggle.getClientRects().length) openOverlay("inspector-open");
+    void refreshSessions().catch(error => showToast(error.message));
+  }
   document.querySelector("#inspector").scrollTop = 0;
 }
 
-function anchorKey(anchor) {
-  return anchor ? [anchor.message_index, anchor.start, anchor.length].join(":") : "";
+// DOM positions count UTF-16 units; persisted anchors count Python Unicode characters.
+function textSpans(body) {
+  const spans = [];
+  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    const start = sourceOffsets.get(node);
+    if (start !== undefined) spans.push({ node, start, end: start + node.length });
+  }
+  return spans;
+}
+
+function selectedAnchor(range) {
+  const parent = range.commonAncestorContainer;
+  const body = (parent.nodeType === Node.TEXT_NODE ? parent.parentElement : parent)
+    .closest?.("[data-message-index] .message-body");
+  if (!body || !elements.conversation.contains(body) || !range.toString().trim()) return null;
+  const article = body.closest("[data-message-index]");
+  const raw = sourceTexts.get(article);
+  const before = range.cloneRange();
+  before.selectNodeContents(body);
+  before.setEnd(range.startContainer, range.startOffset);
+  const left = before.toString().length;
+  const right = left + range.toString().length;
+  let pos = 0, start = null;
+  for (const span of textSpans(body)) {
+    const end = pos + span.node.length;
+    if (pos <= left && left < end) start = span.start + left - pos;
+    if (start !== null && right <= end) {
+      const finish = span.start + right - pos;
+      return { message_index: Number(article.dataset.messageIndex),
+        start: [...raw.slice(0, start)].length, length: [...raw.slice(start, finish)].length };
+    }
+    pos = end;
+  }
+  return null;
+}
+
+function sourceRange(anchor) {
+  if (!anchor) return null;
+  const article = elements.conversation.querySelector(`[data-message-index="${anchor.message_index}"]`);
+  if (!article) return null;
+  const raw = [...sourceTexts.get(article)];
+  const start = raw.slice(0, anchor.start).join("").length;
+  const end = start + raw.slice(anchor.start, anchor.start + anchor.length).join("").length;
+  const spans = textSpans(article.querySelector(".message-body"));
+  const first = spans.find(s => s.end > start && s.start < end);
+  const last = spans.findLast(s => s.start < end && s.end > start);
+  if (!first || !last) return null;
+  const range = document.createRange();
+  range.setStart(first.node, Math.max(start - first.start, 0));
+  range.setEnd(last.node, Math.min(end - last.start, last.node.length));
+  return range;
+}
+
+let pulseTimer;
+function jumpToSource(anchor) {
+  const range = sourceRange(anchor);
+  if (!range) { showToast("未找到引用的原文"); return; }
+  const box = elements.conversation.getBoundingClientRect();
+  const rect = range.getClientRects()[0];
+  if (!rect) return;
+  elements.conversation.scrollBy({ top: rect.top - box.top - box.height / 3, behavior: "instant" });
+  const horizontal = range.startContainer.parentElement.closest("pre, .table-wrap");
+  if (horizontal) horizontal.scrollLeft += rect.left - horizontal.getBoundingClientRect().left - 20;
+  if (!CSS.highlights) {
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    return;
+  }
+  clearTimeout(pulseTimer);
+  const pulse = new Highlight(range);
+  pulse.priority = 1; // Keep the flash above persistent links while session.list refreshes.
+  CSS.highlights.set("source-pulse", pulse);
+  pulseTimer = setTimeout(() => CSS.highlights.delete("source-pulse"), 1300);
+}
+
+function bindSelection() {
+  const action = document.querySelector("#ask-selection");
+  let anchor = null;
+  function dismiss() {
+    action.hidden = true;
+    anchor = null;
+  }
+  function place() {
+    const selection = window.getSelection();
+    if (selection.isCollapsed || !selection.rangeCount || elements.dockChat.disabled) return dismiss();
+    const range = selection.getRangeAt(0);
+    anchor = selectedAnchor(range);
+    if (!anchor) return dismiss();
+    const rects = range.getClientRects();
+    const rect = rects[rects.length - 1];
+    if (!rect) return dismiss();
+    const box = elements.conversation.getBoundingClientRect();
+    if (rect.bottom < box.top || rect.top > box.bottom) return dismiss();
+    action.hidden = false;
+    const x = (rect.left + rect.right - action.offsetWidth) / 2;
+    const above = rect.top - action.offsetHeight - 8;
+    action.style.left = Math.max(8, Math.min(x, innerWidth - action.offsetWidth - 8)) + "px";
+    action.style.top = Math.min(innerHeight - action.offsetHeight - 8,
+      above < 8 ? rect.bottom + 8 : above) + "px";
+  }
+  document.addEventListener("selectionchange", place);
+  document.addEventListener("pointerdown", event => { if (!action.contains(event.target)) dismiss(); });
+  document.addEventListener("keydown", event => { if (event.key === "Escape") dismiss(); });
+  elements.conversation.addEventListener("scroll", () => { if (!action.hidden) place(); });
+  window.addEventListener("resize", dismiss);
+  action.onmousedown = event => event.preventDefault();
+  action.onclick = () => {
+    if (!anchor) return;
+    const selected = anchor;
+    dismiss();
+    window.getSelection().removeAllRanges();
+    openSide(selected);
+  };
 }
 
 function renderSideThreads() {
   if (sideClient) return;
-  const children = state.sessions.filter(s => s.parent_session_id && s.parent_session_id === selectedSessionID());
-  for (const group of elements.conversation.querySelectorAll(".message-followups")) {
-    const index = Number(group.parentElement.dataset.messageIndex);
-    group.replaceChildren(...children.filter(s => s.fork_anchor?.message_index === index).map(s => {
+  const children = sideThreads();
+  const links = new Map();
+  const ranges = [];
+  const buttons = children.map(s => {
+    const anchor = s.fork_anchor;
+    const range = sourceRange(anchor);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.sessionId = s.session_id;
+    button.setAttribute("aria-pressed", String(s.session_id === dockSession));
+    const title = document.createElement("strong");
+    title.textContent = sessionDisplayName(s);
+    button.append(title);
+    button.onclick = () => openSide(anchor, s.session_id);
+    if (range) {
+      ranges.push(range);
+      const quote = document.createElement("span");
+      quote.textContent = range.toString();
+      button.append(quote);
       const link = document.createElement("button");
       link.type = "button";
       link.className = "thread-link";
-      link.textContent = "↳ " + sessionDisplayName(s);
-      link.onclick = () => setDockView(true, s.fork_anchor);
-      return link;
-    }));
-  }
-  const picker = document.querySelector("#side-threads");
-  picker.hidden = !children.length;
-  picker.querySelector("div").replaceChildren(...children.map(s => {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.textContent = sessionDisplayName(s);
-    button.dataset.anchor = anchorKey(s.fork_anchor);
-    button.setAttribute("aria-pressed", String(anchorKey(s.fork_anchor) === anchorKey(dockAnchor)));
-    button.onclick = () => { picker.open = false; setDockView(true, s.fork_anchor); };
+      link.textContent = "↳ " + title.textContent;
+      link.title = quote.textContent;
+      link.onclick = button.onclick;
+      if (!links.has(anchor.message_index)) links.set(anchor.message_index, []);
+      links.get(anchor.message_index).push(link);
+    }
     return button;
-  }));
+  });
+  for (const group of elements.conversation.querySelectorAll(".message-followups")) {
+    group.replaceChildren(...(links.get(Number(group.parentElement.dataset.messageIndex)) || []));
+  }
+  if (CSS.highlights) CSS.highlights.set("side-links", new Highlight(...ranges));
+  const picker = document.querySelector("#side-threads");
+  picker.replaceChildren(...buttons);
+  picker.hidden = !buttons.length;
+  document.querySelector("#side-empty").hidden = Boolean(dockParent || buttons.length);
+  elements.dockChat.textContent = children.length ? "侧聊 · " + children.length : "侧聊";
 }
 
-function linkFollowUp(view, index, raw) {
-  view.article.dataset.messageIndex = index;
-  sourceTexts.set(view.article, raw);
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "follow-up";
-  button.textContent = "追问";
-  button.title = "选中原文后追问，或就这条消息追问";
-  button.onmousedown = event => event.preventDefault(); // Keep the selection when clicking.
-  button.onclick = () => {
-    const selection = window.getSelection();
-    const range = selection?.rangeCount && selection.getRangeAt(0);
-    let start = 0, text = raw;
-    if (range && !range.collapsed && view.body.contains(range.commonAncestorContainer)) {
-      text = range.toString();
-      const prefix = range.cloneRange();
-      prefix.selectNodeContents(view.body);
-      prefix.setEnd(range.startContainer, range.startOffset);
-      let offset = -1;
-      const occurrences = prefix.toString().split(text).length;
-      for (let n = 0; n < occurrences; n++) {
-        offset = raw.indexOf(text, offset + 1);
-        if (offset < 0) break;
-      }
-      if (!text || offset < 0) { showToast("请选择一段连续的原文，或取消选择后追问整条消息"); return; }
-      start = [...raw.slice(0, offset)].length;
-    }
-    setDockView(true, { message_index: index, start, length: Math.min([...text].length, 240) });
-  };
-  view.article.querySelector(".message-header").append(button);
-  const group = document.createElement("div");
-  group.className = "message-followups";
-  view.article.append(group);
-}
 
 function closeCommandMenu() {
   elements.commandMenu.hidden = true;
@@ -894,6 +1009,8 @@ function updateControls() {
     document.querySelector("#side-frame").replaceChildren();
     dockParent = null;
     dockAnchor = null;
+    dockSession = null;
+    renderSideThreads();
   }
   elements.dockChat.disabled = elements.sideToggle.disabled =
     sideClient || !sessionID || !supportedMethods.has("session.side.inspect");
@@ -1102,31 +1219,38 @@ function appendMessage(role, content, reasoning = "", itemKey = "") {
   if (role === "assistant") {
     renderMarkdown(body, content);
   } else {
-    body.textContent = content;
+    appendSourceText(body, content, 0);
   }
   article.append(body);
   conversationRoot().append(article);
   return { article, body, reasoningBody, reasoningDetails: reasoningBody?.parentElement || null };
 }
 
-function appendInline(parent, text) {
+function appendSourceText(parent, text, start) {
+  if (!text) return;
+  const node = document.createTextNode(text);
+  sourceOffsets.set(node, start);
+  parent.append(node);
+}
+
+function appendInline(parent, text, start) {
   const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\))/g;
   let cursor = 0;
   for (const match of text.matchAll(pattern)) {
-    if (match.index > cursor) parent.append(document.createTextNode(text.slice(cursor, match.index)));
+    appendSourceText(parent, text.slice(cursor, match.index), start + cursor);
     const token = match[0];
     if (token.startsWith("`")) {
       const code = document.createElement("code");
-      code.textContent = token.slice(1, -1);
+      appendSourceText(code, token.slice(1, -1), start + match.index + 1);
       parent.append(code);
     } else if (token.startsWith("**")) {
       const strong = document.createElement("strong");
-      strong.textContent = token.slice(2, -2);
+      appendSourceText(strong, token.slice(2, -2), start + match.index + 2);
       parent.append(strong);
     } else {
       const split = token.lastIndexOf("](");
       const link = document.createElement("a");
-      link.textContent = token.slice(1, split);
+      appendSourceText(link, token.slice(1, split), start + match.index + 1);
       link.href = token.slice(split + 2, -1);
       link.target = "_blank";
       link.rel = "noreferrer noopener";
@@ -1134,7 +1258,7 @@ function appendInline(parent, text) {
     }
     cursor = match.index + token.length;
   }
-  if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
+  appendSourceText(parent, text.slice(cursor), start + cursor);
 }
 
 function tableCells(line) {
@@ -1151,12 +1275,19 @@ function isTableDivider(line) {
 
 function renderMarkdown(container, markdown) {
   container.classList.add("rendered-markdown");
-  const lines = String(markdown || "").replaceAll("\r\n", "\n").split("\n");
+  const lines = String(markdown || "").split("\n");
+  let position = 0;
+  const starts = lines.map(line => {
+    const start = position;
+    position += line.length + 1;
+    return start;
+  });
   const fragment = document.createDocumentFragment();
   let index = 0;
 
   while (index < lines.length) {
     const line = lines[index];
+    const lineStart = starts[index];
     if (!line.trim()) {
       index += 1;
       continue;
@@ -1171,7 +1302,7 @@ function renderMarkdown(container, markdown) {
       if (index < lines.length) index += 1;
       const pre = document.createElement("pre");
       const code = document.createElement("code");
-      code.textContent = codeLines.join("\n");
+      appendSourceText(code, codeLines.join("\n"), lineStart + line.length + 1);
       pre.append(code);
       fragment.append(pre);
       continue;
@@ -1179,40 +1310,38 @@ function renderMarkdown(container, markdown) {
     const heading = line.match(/^(#{1,4})\s+(.+)$/);
     if (heading) {
       const element = document.createElement(`h${heading[1].length}`);
-      appendInline(element, heading[2]);
+      appendInline(element, heading[2], lineStart + line.length - heading[2].length);
       fragment.append(element);
       index += 1;
       continue;
     }
     if (line.includes("|") && index + 1 < lines.length && isTableDivider(lines[index + 1])) {
-      const headers = tableCells(line);
+      const rowAt = (i, tag) => {
+        const row = document.createElement("tr");
+        let offset = 0;
+        for (const value of tableCells(lines[i])) {
+          const cell = document.createElement(tag);
+          const start = lines[i].indexOf(value, offset);
+          appendInline(cell, value, starts[i] + start);
+          row.append(cell);
+          offset = start + value.length;
+        }
+        return row;
+      };
+      const headerRow = rowAt(index, "th");
       const rows = [];
       index += 2;
       while (index < lines.length && lines[index].includes("|") && lines[index].trim()) {
-        rows.push(tableCells(lines[index]));
+        rows.push(rowAt(index, "td"));
         index += 1;
       }
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
       const table = document.createElement("table");
       const thead = document.createElement("thead");
-      const headerRow = document.createElement("tr");
-      for (const value of headers) {
-        const cell = document.createElement("th");
-        appendInline(cell, value);
-        headerRow.append(cell);
-      }
       thead.append(headerRow);
       const tbody = document.createElement("tbody");
-      for (const values of rows) {
-        const row = document.createElement("tr");
-        for (const value of values) {
-          const cell = document.createElement("td");
-          appendInline(cell, value);
-          row.append(cell);
-        }
-        tbody.append(row);
-      }
+      tbody.append(...rows);
       table.append(thead, tbody);
       wrap.append(table);
       fragment.append(wrap);
@@ -1227,7 +1356,7 @@ function renderMarkdown(container, markdown) {
         const item = lines[index].match(matcher);
         if (!item) break;
         const li = document.createElement("li");
-        appendInline(li, item[1]);
+        appendInline(li, item[1], starts[index] + lines[index].length - item[1].length);
         list.append(li);
         index += 1;
       }
@@ -1236,12 +1365,11 @@ function renderMarkdown(container, markdown) {
     }
     if (line.startsWith("> ")) {
       const quote = document.createElement("blockquote");
-      const quoted = [];
       while (index < lines.length && lines[index].startsWith("> ")) {
-        quoted.push(lines[index].slice(2));
+        if (quote.childNodes.length) appendSourceText(quote, "\n", starts[index] - 1);
+        appendInline(quote, lines[index].slice(2), starts[index] + 2);
         index += 1;
       }
-      appendInline(quote, quoted.join("\n"));
       fragment.append(quote);
       continue;
     }
@@ -1267,7 +1395,7 @@ function renderMarkdown(container, markdown) {
       index += 1;
     }
     const paragraph = document.createElement("p");
-    appendInline(paragraph, paragraphLines.join("\n"));
+    appendInline(paragraph, paragraphLines.join("\n"), lineStart);
     fragment.append(paragraph);
   }
   container.replaceChildren(fragment);
@@ -1283,10 +1411,10 @@ function renderMessages(messages) {
   if (sideClient && forkBoundary !== null) {
     const origin = document.createElement("div");
     origin.className = "fork-origin";
-    origin.textContent = `从主聊分叉 · 继承 ${forkBoundary} 条消息`;
+    origin.textContent = sourceAnchor ? "引用原文" : "主聊分支";
     if (sourceAnchor) {
       const quote = document.createElement("blockquote");
-      quote.textContent = sourceQuote;
+      quote.textContent = window.frameElement?.dataset.quote || sourceQuote;
       const back = document.createElement("button");
       back.type = "button";
       back.className = "text-button";
@@ -1318,7 +1446,11 @@ function renderMessages(messages) {
     }
     const view = appendMessage(message.role, message.content || "", message.reasoning_content || "");
     if (!sideClient && message.content?.trim() && index < state.selectedSession.finished_message_count) {
-      linkFollowUp(view, index, message.content);
+      view.article.dataset.messageIndex = index;
+      sourceTexts.set(view.article, message.content);
+      const group = document.createElement("div");
+      group.className = "message-followups";
+      view.article.append(group);
     }
   }
 
@@ -1890,7 +2022,13 @@ async function selectSession(sessionID) {
     if (navigation !== state.navigationRevision) return;
     closeHistorySummary();
     state.selectedSession = result.session;
-    if (sideClient) forkBoundary = result.session.fork_message_count;
+    if (sideClient) {
+      forkBoundary = result.session.fork_message_count;
+      if (sourceAnchor) {
+        const raw = result.messages[sourceAnchor.message_index]?.content || "";
+        sourceQuote = [...raw].slice(sourceAnchor.start, sourceAnchor.start + sourceAnchor.length).join("");
+      }
+    }
     state.draftCreation = null;
     state.selectedSkills.clear();
     if (state.skillCatalog) renderSkills(state.skillCatalog);
@@ -2115,7 +2253,7 @@ async function startTurn(userInput) {
     return;
   }
   if (command?.run || command?.choices) {
-    if (sideClient && command.name === "/new") { showToast("每个主聊有一个侧聊"); return; }
+    if (sideClient && command.name === "/new") { showToast("请在主聊选中原文新建侧聊"); return; }
     if (text.length !== token.length) {
       showToast(command.name + " 不接受参数");
       return;
@@ -2162,6 +2300,7 @@ async function startTurn(userInput) {
       closeHistorySummary();
       state.selectedSession = result.session;
       sessionID = result.session.session_id;
+      if (sideClient) parent.postMessage({ type: "side.created", sessionID }, location.origin);
       state.draftCreation = null;
       await refreshSessions();
     }
@@ -2180,14 +2319,6 @@ async function startTurn(userInput) {
     state.selectedSkills.clear();
     if (state.skillCatalog) renderSkills(state.skillCatalog);
   } catch (error) {
-    if (sideClient && error.code === "side_exists") {
-      state.sending = false;
-      await refreshSessions();
-      await selectSession(error.data.session_id);
-      forkBoundary = state.selectedSession?.fork_message_count ?? forkBoundary;
-      showToast("已打开其他页面创建的侧聊；草稿尚未发送");
-      return;
-    }
     if (compact) {
       if (error.code === "compaction_cancelled") {
         showToast("本次压缩已取消，原上下文未变");
@@ -2528,7 +2659,10 @@ async function handleEvent(event) {
   if (sessionID !== selectedSessionID()) {
     if (sideClient) return;
     if (!sessionSummary(sessionID) && event.type === "turn.started") await refreshSessions();
-    if (sessionSummary(sessionID)?.parent_session_id) return;
+    if (sessionSummary(sessionID)?.parent_session_id) {
+      if (event.type === "session.renamed") await refreshSessions();
+      return;
+    }
   }
   const payload = event.payload || {};
   const previous = state.lastSequence.get(sessionID) || 0;
@@ -2948,39 +3082,18 @@ function bindUI() {
   elements.sidebarToggle.addEventListener("click", () => openOverlay("sidebar-open"));
   elements.sideToggle.addEventListener("click", () => setDockView(elements.sidePanel.hidden ||
     (elements.inspectorToggle.getClientRects().length && !elements.body.classList.contains("inspector-open"))));
+  if (!sideClient) bindSelection();
   window.addEventListener("message", event => {
     const frame = document.querySelector("#side-frame iframe");
     if (!frame || event.origin !== location.origin || event.source !== frame.contentWindow ||
-        event.data?.type !== "side.source" || !dockAnchor || dockParent !== selectedSessionID()) return;
-    const article = elements.conversation.querySelector(`[data-message-index="${dockAnchor.message_index}"]`);
-    if (!article) return;
-    closeOverlays();
-    article.scrollIntoView({block: "center"});
-    article.tabIndex = -1;
-    article.focus({preventScroll: true});
-    article.animate([{backgroundColor: "#d9efe5"}, {backgroundColor: "transparent"}], {duration: 1400});
-    const raw = [...sourceTexts.get(article)];
-    const quote = raw.slice(dockAnchor.start, dockAnchor.start + dockAnchor.length).join("");
-    const nth = raw.slice(0, dockAnchor.start).join("").split(quote).length;
-    const body = article.querySelector(".message-body");
-    let start = -1;
-    for (let n = 0; n < nth; n++) {
-      start = body.textContent.indexOf(quote, start + 1);
-      if (start < 0) return; // Formatted whole-message excerpts may only resolve to the message.
+        dockParent !== selectedSessionID()) return;
+    if (event.data?.type === "side.created") {
+      dockSession = event.data.sessionID;
+      void refreshSessions().catch(error => showToast(error.message));
     }
-    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-    const range = document.createRange();
-    let pos = 0;
-    while (walker.nextNode()) {
-      const node = walker.currentNode, end = pos + node.length;
-      if (pos <= start && start < end) range.setStart(node, start - pos);
-      if (pos < start + quote.length && start + quote.length <= end) {
-        range.setEnd(node, start + quote.length - pos);
-        window.getSelection().removeAllRanges();
-        window.getSelection().addRange(range);
-        break;
-      }
-      pos = end;
+    if (event.data?.type === "side.source" && dockAnchor) {
+      closeOverlays();
+      jumpToSource(dockAnchor);
     }
   });
   elements.dockChat.addEventListener("click", () => setDockView(true));
@@ -3033,13 +3146,19 @@ async function initialize() {
     pollEvents();
     setConnection("已连接", "online");
     if (sideClient) {
-      const source = await rpc("session.side.inspect", { session_id: sideParent, anchor: sourceAnchor });
-      forkBoundary = source.through;
-      sourceQuote = source.quote;
-      if (source.side_session_id) {
-        await refreshSessions();
-        await selectSession(source.side_session_id);
+      const existing = sideParams.get("session");
+      if (existing) {
+        const entry = sessionSummary(existing);
+        if (!sideParent || entry?.parent_session_id !== sideParent) throw new Error("未找到对应侧聊");
+        sourceAnchor = entry.fork_anchor;
+        await selectSession(existing);
       } else {
+        const source = await rpc("session.side.inspect", { session_id: sideParent, anchor: sourceAnchor });
+        if (source.end_offset !== sourceAnchor.start + sourceAnchor.length) {
+          throw new Error("请重启服务以按选区末尾截断上下文");
+        }
+        forkBoundary = source.through;
+        sourceQuote = source.quote;
         createSession();
         if (state.models.some(m => m.provider_id === source.provider_id && m.model_id === source.model_id)) {
           Object.assign(state.selectedSession, { provider_id: source.provider_id, model_id: source.model_id,
@@ -3047,6 +3166,8 @@ async function initialize() {
           updateControls();
         }
       }
+      elements.promptInput.placeholder = "继续追问";
+      elements.promptInput.focus();
     } else {
       const first = state.sessions.find(session => !session.parent_session_id);
       if (first) await selectSession(first.session_id);

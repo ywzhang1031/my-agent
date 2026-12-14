@@ -13,7 +13,7 @@ from my_agent.config import ConfiguredModel
 from my_agent.control import ApprovalGrant
 from my_agent.event_store import EventStore
 from my_agent.goals import GoalState, GoalStep
-from my_agent.messages import AssistantMessage, UserMessage
+from my_agent.messages import AssistantMessage, ToolCall, ToolResultMessage, UserMessage
 from my_agent.modes import BUILD_MODE, COLLABORATION_MODES, get_mode
 from my_agent.permissions import PermissionPolicy
 from my_agent.rpc import (
@@ -241,7 +241,8 @@ class AppServerTests(unittest.TestCase):
         anchor = {"message_index": 1, "start": 1, "length": 3}
         key = {"session_id": parent.session_id, "anchor": anchor}
         draft = self.rpc("session.side.inspect", **key).result
-        self.assertEqual((draft["through"], draft["quote"], draft["side_session_id"]), (2, "nsw", None))
+        self.assertEqual(draft["end_offset"], 4)
+        self.assertEqual((draft["through"], draft["quote"]), (2, "nsw"))
         self.assertEqual(len(self.store.list_sessions()), 1)
         self.assertFalse(self.rpc("session.side.inspect", session_id=parent.session_id,
                                   anchor={**anchor, "message_index": 2}).ok)
@@ -253,19 +254,44 @@ class AppServerTests(unittest.TestCase):
         self.assertFalse(self.rpc("session.create", **{**create, "through": 4}).ok)
         sid = self.rpc("session.create", **create).result["session"]["session_id"]
         child = self.store.load(sid)
-        self.assertEqual([m.content for m in child.messages], ["source", "answer"])
+        self.assertEqual([m.content for m in child.messages], ["source", "answ"])
         self.assertEqual(child.context_summary, "")
         self.assertIsNone(child.pending_turn)
         self.assertIsNone(child.goal)
-        self.assertEqual(self.rpc("session.create", **create).error.code, "side_exists")
-        self.assertEqual(self.rpc("session.side.inspect", **key).result["side_session_id"], sid)
-        second = self.rpc("session.create", **{**create, "anchor": {**anchor, "start": 0}})
+        replay = RequestEnvelope(method="session.create", params=create)
+        second = self.app.handle(replay)
         self.assertTrue(second.ok)
+        self.assertEqual(self.app.handle(replay), second)
         self.assertNotEqual(second.result["session"]["session_id"], sid)
-        self.assertFalse(self.rpc("session.side.inspect", session_id=sid).ok)
+        self.assertEqual(len(self.store.list_sessions()), 3)
+        self.assertFalse(self.rpc("session.side.inspect", session_id=sid, anchor=anchor).ok)
         other = self.store.create(self.workspace.parent)
         self.assertEqual(self.rpc("session.create", parent_session_id=other.session_id, through=0).error.code,
                          "workspace_mismatch")
+
+    def test_fork_cuts_visible_text_before_hidden_state_tools_and_summary(self):
+        parent = self.store.create(self.workspace)
+        parent.messages = [
+            UserMessage("query ending"), AssistantMessage("step one then two",
+                tool_calls=[ToolCall("c", "read_file", {"path": "later"})],
+                reasoning_content="hidden", provider_data={"id": "later"}),
+            ToolResultMessage("c", "read_file", "observation"), AssistantMessage("answer"),
+        ]
+        parent.summarized_message_count, parent.context_summary = 4, "answer inside summary"
+        self.store.save(parent)
+        for index, length, expected in [(0, 5, [UserMessage("query")]),
+                                        (1, 8, [UserMessage("query ending"), AssistantMessage("step one")])]:
+            anchor = {"message_index": index, "start": 0, "length": length}
+            result = self.rpc("session.create", parent_session_id=parent.session_id,
+                              through=index + 1, anchor=anchor)
+            child = self.store.load(result.result["session"]["session_id"])
+            self.assertEqual(child.messages, expected)
+            self.assertEqual((child.summarized_message_count, child.context_summary), (0, ""))
+        self.assertEqual(self.store.load(parent.session_id).messages, parent.messages)
+        for bad in (None, {"message_index": 2, "start": 0, "length": 2},
+                    {"message_index": 1, "start": 7, "length": 400}):
+            self.assertFalse(self.rpc("session.create", parent_session_id=parent.session_id,
+                                      through=3, anchor=bad).ok)
 
     def test_app_server_exposes_a_process_instance_id(self) -> None:
         self.assertTrue(self.app.instance_id)
