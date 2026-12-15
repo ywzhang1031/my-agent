@@ -5,6 +5,7 @@ import signal
 import sys
 import tempfile
 import threading
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 
@@ -29,6 +30,7 @@ from my_agent.workspace import Workspace
 
 def main():
     gated = "--gate-compaction" in sys.argv
+    restartable = "--restartable" in sys.argv
     release = threading.Semaphore(0)
     if gated:
         def read_release():
@@ -39,6 +41,8 @@ def main():
 
     class FixtureAdapter(ScriptedProviderAdapter):
         def stream_once(self, request, cancel_event=None):
+            if restartable and "DRAFT_ONLY_" in repr(request):
+                raise AssertionError("unsent draft reached the provider")
             if request.messages[-1].content == "Compare alpha and beta, then discuss gamma":
                 self._replies.insert(0, ModelResponse.from_parts(
                     text="先比较 alpha 和 beta。\n\n𠮷：**beta** 的 `成本` 更低，但需要验证吞吐量。",
@@ -72,8 +76,16 @@ def main():
     def stop(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, stop)
-    with tempfile.TemporaryDirectory(prefix="my-agent-web-test-") as temporary:
+    # For the restart test the JS runner owns the temporary directory across processes.
+    port = 0
+    if restartable:
+        if not Path.cwd().name.startswith("my-agent-web-test-"):
+            raise RuntimeError("expected a temporary test directory")
+        port = int(sys.argv[sys.argv.index("--restartable") + 1])
+    with (nullcontext(Path.cwd() / "workspace") if restartable else
+          tempfile.TemporaryDirectory(prefix="my-agent-web-test-")) as temporary:
         root = Path(temporary)
+        root.mkdir(exist_ok=True)
         (root / "AGENTS.md").write_text("Use the offline fixture. Do not call external services.\n", encoding="utf-8")
         skills = root / ".agents" / "skills"
         for name, metadata in (
@@ -81,7 +93,7 @@ def main():
             ("invalid-skill", "license: MIT"),
         ):
             directory = skills / name
-            directory.mkdir(parents=True)
+            directory.mkdir(parents=True, exist_ok=True)
             (directory / "SKILL.md").write_text(f"---\nname: {name}\n{metadata}\n---\nWorkflow body not loaded.\n", encoding="utf-8")
         store = SessionStore(root / ".my-agent" / "sessions")
         service = AgentService(tool_registry_factory=build_tool_registry, save_session=store.save,
@@ -109,7 +121,7 @@ def main():
                                      description="Offline fixture", context_window_tokens=10000,
                                      max_output_tokens=1000) for name in ("scripted-model", "side-model")),
                         modes=COLLABORATION_MODES)
-        server = LocalWebServer(app, port=0)
+        server = LocalWebServer(app, port=port)
         print(server.url, flush=True)
         try:
             server.serve_forever()

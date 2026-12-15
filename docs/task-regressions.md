@@ -29,11 +29,16 @@
 
 ```bash
 node scripts/check_web_ui.cjs
+node scripts/check_web_drafts.cjs
 ```
 
 如 Playwright 在共享依赖目录，设置 `NODE_PATH` 指向该目录。脚本自行启动随机端口的临时服务，
 验证空草稿不落盘、首次发送命名、双击去重、手动标题、断网后同 ID 重试、刷新和桌面/手机布局。
 退出时关闭测试服务与浏览器。截图写到 gitignored `.my-agent/ui-checks/`。
+
+`check_web_drafts.cjs` 使用临时 Chrome 配置和离线模型，关闭浏览器与服务进程后在原端口重启，
+核对主聊、侧聊和未发送新对话的文字、选区、输入框和消息区滚动位置。用草稿标记检查请求、
+模型输入、数据库与轨迹，另测发送失败保留、接受后清除、凭据排除和禁用本地存储时的页面内暂存。
 
 ## 不应作出的结论
 

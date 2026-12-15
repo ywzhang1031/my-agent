@@ -148,6 +148,140 @@ const state = {
 
 let toastTimer = null;
 
+// Browser-only state. This module gets the composer and transcript, never a
+// session, credential form, service token or RPC client.
+function createChatView(workspace, input, box) {
+  const prefix = "my-agent:view:v1:" + JSON.stringify(workspace) + ":";
+  const drafts = prefix + "draft:";
+  const positions = prefix + "scroll:";
+  const host = sideClient && window.frameElement ? parent : window;
+  const fallback = host.myAgentVolatileViews ??= new Map();
+  let warned = false;
+  let key = null;
+  let readingTop = null; // null follows the newest message, including during streaming.
+
+  function read(name) {
+    if (fallback.has(name)) return fallback.get(name);
+    try { return JSON.parse(localStorage.getItem(name)); }
+    catch { return null; }
+  }
+
+  function write(name, value) {
+    try {
+      if (value === null) localStorage.removeItem(name);
+      else localStorage.setItem(name, JSON.stringify(value));
+      fallback.delete(name);
+    } catch {
+      fallback.set(name, value);
+      if (!warned) {
+        warned = true;
+        showToast("浏览器本地存储不可用，草稿和阅读位置仅在当前页面保留");
+      }
+    }
+  }
+
+  function sideDrafts(id) {
+    const startKey = drafts + "side:" + id + ":";
+    const keys = new Set(fallback.keys());
+    try { for (const name of Object.keys(localStorage)) keys.add(name); }
+    catch { /* Storage blocked; use this page's drafts. */ }
+    const entries = [];
+    for (const name of keys) {
+      if (!name.startsWith(startKey) || !read(name)?.text) continue;
+      const [message_index, start, length] = name.slice(startKey.length).split(":").map(Number);
+      if (![message_index, start, length].every(Number.isSafeInteger) || message_index < 0 || start < 0 || length <= 0) continue;
+      entries.push({ session_id: null, title: "未发送草稿", fork_anchor: { message_index, start, length } });
+    }
+    return entries;
+  }
+
+  function save(edit = false) {
+    if (!key) return;
+    const saved = read(drafts + key);
+    // A delayed selection or scroll event must not resurrect an earlier draft.
+    if (!edit && (!input.value || saved?.text !== input.value || !input.clientHeight)) return;
+    const draft = input.value ? {
+      text: input.value, start: input.selectionStart, end: input.selectionEnd,
+      direction: input.selectionDirection, top: input.scrollTop,
+    } : null;
+    if (!edit && saved.start === draft.start && saved.end === draft.end &&
+        saved.direction === draft.direction && saved.top === draft.top) return;
+    write(drafts + key, draft);
+    if (key.startsWith("side:") && Boolean(saved) !== Boolean(draft)) {
+      parent.postMessage({ type: "side.drafts" }, location.origin);
+    }
+  }
+
+  function setText(text) {
+    input.value = text;
+    resizePrompt();
+    save(true);
+  }
+
+  function open(id) {
+    const next = id ? "session:" + id : sideClient ? sideDraftKey(sideParent, sourceAnchor) : "new";
+    if (next === key) return;
+    key = next;
+    const draft = read(drafts + key);
+    input.value = typeof draft?.text === "string" ? draft.text : "";
+    resizePrompt();
+    if (input.value) {
+      input.setSelectionRange(draft.start, draft.end, draft.direction);
+      input.scrollTop = draft.top || 0;
+    }
+    const top = read(positions + key);
+    readingTop = Number.isFinite(top) && top >= 0 ? top : null;
+  }
+
+  // Creating a session does not mean the server has accepted its first turn.
+  function adopt(id) {
+    const previous = key;
+    key = "session:" + id;
+    save(true);
+    if (read(drafts + previous)?.text === input.value) write(drafts + previous, null);
+  }
+
+  function savePosition() {
+    if (!key || !box.clientHeight) return;
+    const bottom = box.scrollHeight - box.clientHeight - box.scrollTop <= 2;
+    const top = bottom ? null : Math.max(0, box.scrollTop);
+    if (top === readingTop) return;
+    readingTop = top;
+    write(positions + key, top);
+  }
+
+  function restorePosition() {
+    if (!key || !box.clientHeight) return;
+    box.scrollTo({ top: readingTop ?? box.scrollHeight, behavior: "instant" });
+  }
+
+  function accepted() {
+    // Another tab may already have started a different draft.
+    if (read(drafts + key)?.text === input.value) write(drafts + key, null);
+    input.value = "";
+    resizePrompt();
+    write(positions + key, null);
+    readingTop = null;
+    restorePosition();
+  }
+
+  input.addEventListener("input", () => save(true));
+  for (const name of ["selectionchange", "select", "keyup", "scroll", "blur"]) {
+    input.addEventListener(name, () => save());
+  }
+  box.addEventListener("scroll", savePosition);
+  new ResizeObserver(restorePosition).observe(box);
+  window.addEventListener("pagehide", () => { save(); savePosition(); });
+  return { open, adopt, accepted, setText, sideDrafts, restorePosition,
+    follow() { if (readingTop === null) restorePosition(); } };
+}
+
+function sideDraftKey(id, anchor) {
+  return "side:" + id + ":" + [anchor.message_index, anchor.start, anchor.length].join(":");
+}
+
+const chatView = createChatView(bootstrap?.workspace, elements.promptInput, elements.conversation);
+
 // List only commands this client can actually dispatch.
 const composerCommands = [
   { name: "/compact", description: "压缩历史 · 可填写重点", editArguments: true,
@@ -342,6 +476,8 @@ function bindSelection() {
 function renderSideThreads() {
   if (sideClient) return;
   const children = sideThreads();
+  const id = selectedSessionID();
+  if (id) children.push(...chatView.sideDrafts(id));
   const links = new Map();
   const ranges = [];
   const buttons = children.map(s => {
@@ -349,8 +485,10 @@ function renderSideThreads() {
     const range = sourceRange(anchor);
     const button = document.createElement("button");
     button.type = "button";
-    button.dataset.sessionId = s.session_id;
-    button.setAttribute("aria-pressed", String(s.session_id === dockSession));
+    if (s.session_id) button.dataset.sessionId = s.session_id;
+    const active = s.session_id ? s.session_id === dockSession :
+      !dockSession && dockAnchor && sideDraftKey(id, anchor) === sideDraftKey(id, dockAnchor);
+    button.setAttribute("aria-pressed", String(Boolean(active)));
     const title = document.createElement("strong");
     title.textContent = sessionDisplayName(s);
     button.append(title);
@@ -468,9 +606,8 @@ function acceptCommand(name, fillOnly) {
     return;
   }
   closeCommandMenu();
-  elements.promptInput.value = name + (command.editArguments ? " " : "");
+  chatView.setText(name + (command.editArguments ? " " : ""));
   elements.promptInput.focus();
-  resizePrompt();
   if ((!fillOnly || command.choices) && !command.editArguments) elements.composer.requestSubmit();
 }
 
@@ -1459,8 +1596,7 @@ function renderMessages(messages) {
   renderActivities();
 
   renderLiveItems(selectedSessionID());
-
-  scrollConversation();
+  chatView.restorePosition();
 }
 
 function isCompacting(sessionID) {
@@ -1548,13 +1684,6 @@ function renderLiveItems(sessionID) {
     view.reasoningBody.textContent = reasoning;
     view.reasoningDetails.hidden = !reasoning;
   }
-  scrollConversation();
-}
-
-function scrollConversation() {
-  window.requestAnimationFrame(() => {
-    elements.conversation.scrollTop = elements.conversation.scrollHeight;
-  });
 }
 
 function compactJSON(value) {
@@ -2022,6 +2151,7 @@ async function selectSession(sessionID) {
     if (navigation !== state.navigationRevision) return;
     closeHistorySummary();
     state.selectedSession = result.session;
+    chatView.open(sessionID);
     if (sideClient) {
       forkBoundary = result.session.fork_message_count;
       if (sourceAnchor) {
@@ -2084,8 +2214,7 @@ function createSession() {
   state.credentialRequest = null;
   state.renamingSessionID = null;
   elements.approvalPanel.hidden = true;
-  elements.promptInput.value = "";
-  resizePrompt();
+  chatView.open(null);
   cancelSessionRename();
   closeSessionMenu();
   renderMessages([]);
@@ -2258,15 +2387,16 @@ async function startTurn(userInput) {
       showToast(command.name + " 不接受参数");
       return;
     }
-    elements.promptInput.value = "";
-    resizePrompt();
+    chatView.setText("");
     if (command.choices) openCommandChoices(command);
     else command.run();
     return;
   }
   const compact = command?.name === "/compact";
   const skills = [...state.selectedSkills];
+  state.navigationRevision += 1;
   state.sending = true;
+  let optimisticMessage = null;
   updateControls();
   try {
     if (compact) {
@@ -2278,8 +2408,7 @@ async function startTurn(userInput) {
       showToast("正在用当前模型压缩历史…");
       const { context } = await rpc(command.method, { session_id: sessionID, focus });
       if (selectedSessionID() === sessionID) {
-        if (elements.promptInput.value.trim() === text) elements.promptInput.value = "";
-        resizePrompt();
+        if (elements.promptInput.value.trim() === text) chatView.setText("");
         await refreshContext();
       }
       showToast(context.compacted_messages
@@ -2300,13 +2429,12 @@ async function startTurn(userInput) {
       closeHistorySummary();
       state.selectedSession = result.session;
       sessionID = result.session.session_id;
+      chatView.adopt(sessionID);
       if (sideClient) parent.postMessage({ type: "side.created", sessionID }, location.origin);
       state.draftCreation = null;
       await refreshSessions();
     }
-    elements.promptInput.value = "";
-    resizePrompt();
-    appendMessage("user", text);
+    optimisticMessage = appendMessage("user", text).article;
     state.liveItems.set(sessionID, new Map());
     state.itemElements.clear();
     state.credentialRequest = null;
@@ -2316,6 +2444,7 @@ async function startTurn(userInput) {
     updateControls();
     renderSessionList();
     await rpc("turn.start", { session_id: sessionID, user_input: text, skills });
+    chatView.accepted();
     state.selectedSkills.clear();
     if (state.skillCatalog) renderSkills(state.skillCatalog);
   } catch (error) {
@@ -2330,8 +2459,7 @@ async function startTurn(userInput) {
     }
     state.busySessions.delete(sessionID);
     if (!sessionID && error.code === "invalid_params") state.draftCreation = null;
-    if (!elements.promptInput.value) elements.promptInput.value = text;
-    resizePrompt();
+    optimisticMessage?.remove();
     addActivity("Turn 启动失败", error.message, "danger");
     showToast(error.message);
   } finally {
@@ -2621,6 +2749,7 @@ function applyItemEvent(event, status) {
     }
   }
   renderLiveItems(sessionID);
+  if (sessionID === selectedSessionID()) chatView.follow();
 }
 
 async function handleTerminalEvent(event, tone, detail) {
@@ -2960,7 +3089,7 @@ function bindUI() {
   bindChoiceKeys(elements.commandChoices, () => {
     const name = elements.commandChoices.dataset.command;
     closeCommandMenu();
-    elements.promptInput.value = "/";
+    chatView.setText("/");
     elements.promptInput.focus();
     renderCommandMenu();
     const option = [...elements.commandMenu.children].find(item => item.dataset.command === name);
@@ -3091,6 +3220,7 @@ function bindUI() {
       dockSession = event.data.sessionID;
       void refreshSessions().catch(error => showToast(error.message));
     }
+    if (event.data?.type === "side.drafts") renderSideThreads();
     if (event.data?.type === "side.source" && dockAnchor) {
       closeOverlays();
       jumpToSource(dockAnchor);

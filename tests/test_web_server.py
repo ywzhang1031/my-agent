@@ -143,7 +143,14 @@ class LocalWebServerTests(unittest.TestCase):
         self.assertIn('!bootstrap?.instanceID', javascript)
         self.assertIn('event.key === "ContextMenu"', javascript)
         self.assertIn('event.shiftKey && event.key === "F10"', javascript)
-        self.assertNotIn("localStorage", javascript)
+        # Only the local composer may use persistent browser storage. In
+        # particular, neither the credential handler nor RPC can use it.
+        before, marker, rest = javascript.partition("function createChatView(")
+        view, end, after = rest.partition("\n}")
+        self.assertTrue(marker and end)
+        self.assertNotIn("localStorage", before + after)
+        for forbidden in ("credentialKey", "bootstrap.", "rpc(", "fetch(", "elements."):
+            self.assertNotIn(forbidden, view)
 
     def test_rpc_endpoint_requires_token_and_preserves_request_id(self) -> None:
         request = RequestEnvelope(
