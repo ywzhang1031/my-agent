@@ -14,7 +14,10 @@ from my_agent.event_store import EventStore
 from my_agent.messages import ToolCall
 from my_agent.model_invoker import ModelInvoker
 from my_agent.permissions import PermissionPolicy
-from my_agent.protocol import ApprovalRequestedEvent, ResolveApprovalCommand, StartTurnCommand, TurnCompletedEvent, TurnFailedEvent
+from my_agent.protocol import (
+    ApprovalRequestedEvent, InterruptTurnCommand, ResolveApprovalCommand,
+    StartTurnCommand, TurnCompletedEvent, TurnFailedEvent,
+)
 from my_agent.provider import ModelMetadata, ModelResponse, ScriptedProviderAdapter, StopReason
 from my_agent.runtime import AgentRuntime
 from my_agent.sandbox import DANGER_FULL_ACCESS, SandboxPolicy
@@ -113,6 +116,31 @@ class TaskRegressionTests(unittest.TestCase):
         self.assertEqual((self.root / "calc.py").read_bytes(), original)
         self.assertEqual(self.view()["changed_files"], [])
         self.assertNotEqual(self.view()["status"], "checks_passed")
+
+    def test_approval_snapshot_requires_a_live_waiter_not_just_replayed_events(self):
+        session_id = self.state.session_id
+        service, sub, events, _ = self.open_service([self.edit()], supervised=True)
+        service.dispatch(StartTurnCommand(session_id=session_id, user_input="Fix addition"))
+        while True:
+            event = service.next_event(subscription_id=sub, timeout=5)
+            if isinstance(event, ApprovalRequestedEvent):
+                break
+        pending = service.projection(session_id)["pending_approval"]
+        self.assertEqual(pending["request_id"], event.request_id)
+        self.assertEqual(pending["details"]["patch_preview"], event.details["patch_preview"])
+        pending["details"].clear()
+        self.assertTrue(service.projection(session_id)["pending_approval"]["details"])
+
+        # An independent reader sees the exact same durable history without a waiting worker.
+        reader = AgentService(tool_registry_factory=build_tool_registry, event_store=events)
+        self.addCleanup(reader.close)
+        replay = reader.projection(session_id)
+        self.assertEqual(replay["latest_sequence"], event.sequence)
+        self.assertIsNone(replay["pending_approval"])
+        service.dispatch(InterruptTurnCommand(session_id=session_id))
+        service.wait(session_id, timeout=5)
+        self.assertIsNone(service.projection(session_id)["pending_approval"])
+        self.assertIn("return a - b", (self.root / "calc.py").read_text())
 
     def test_missing_commit_requires_recovery_and_does_not_replay_patch(self):
         service, sub, events, _ = self.open_service([self.edit(), self.response("Unused")])

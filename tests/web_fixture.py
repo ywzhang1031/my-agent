@@ -31,6 +31,7 @@ from my_agent.workspace import Workspace
 def main():
     gated = "--gate-compaction" in sys.argv
     restartable = "--restartable" in sys.argv
+    approvals = "--approvals" in sys.argv
     release = threading.Semaphore(0)
     if gated:
         def read_release():
@@ -43,6 +44,13 @@ def main():
         def stream_once(self, request, cancel_event=None):
             if restartable and "DRAFT_ONLY_" in repr(request):
                 raise AssertionError("unsent draft reached the provider")
+            if approvals and request.messages[-1].content in {"approval-a", "approval-b", "approval-side"}:
+                name = request.messages[-1].content
+                patch = f"*** Begin Patch\n*** Add File: {name}.txt\n+{name}\n*** End Patch"
+                self._replies.insert(0, ModelResponse.from_parts(
+                    tool_calls=[ToolCall(name, "apply_patch", {"patch": patch})],
+                    stop_reason=StopReason.TOOL_CALLS,
+                    metadata=ModelMetadata(provider_id="scripted", model_id=self.profile.model_id)))
             if request.messages[-1].content == "Compare alpha and beta, then discuss gamma":
                 self._replies.insert(0, ModelResponse.from_parts(
                     text="先比较 alpha 和 beta。\n\n𠮷：**beta** 的 `成本` 更低，但需要验证吞吐量。",
@@ -114,7 +122,7 @@ def main():
             loop = AgentLoop(workspace=Workspace(root), model=ModelInvoker(adapter),
                              tools=build_tool_registry(mode), permissions=PermissionPolicy(),
                              trace=TraceRecorder(state.trace_path), mode=mode)
-            return AgentRuntime(loop, state, interactive_approvals=False)
+            return AgentRuntime(loop, state, interactive_approvals=approvals)
 
         app = AppServer(workspace=root, session_store=store, agent_service=service, runtime_factory=factory,
                         models=tuple(ConfiguredModel(provider_id="scripted", model_id=name,

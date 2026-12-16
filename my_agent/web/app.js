@@ -136,7 +136,7 @@ const state = {
   itemElements: new Map(),
   activities: [],
   subscriptionID: "",
-  pendingApproval: null,
+  pendingApprovals: new Map(),
   credentialRequest: null,
   credentialsPath: "",
   credentialSaving: false,
@@ -840,7 +840,10 @@ function renderSessionList() {
 
     const indicator = document.createElement("span");
     indicator.className = "session-indicator";
-    if (isCompacting(session.session_id)) {
+    if (state.pendingApprovals.has(session.session_id)) {
+      indicator.dataset.state = "attention";
+      indicator.title = "等待审批";
+    } else if (isCompacting(session.session_id)) {
       indicator.dataset.state = "busy";
       indicator.title = "正在压缩历史";
     } else if (state.busySessions.has(session.session_id)) {
@@ -1280,7 +1283,8 @@ function updateControls() {
   elements.credentialSave.disabled = state.credentialSaving;
   elements.credentialAbort.disabled = state.credentialSaving;
   renderGoal();
-  const status = storageFailure ? "存储故障" : compacting ? compactLabel : busy ? "运行中" : pending ? "等待处理" : sessionID ? "空闲" : "草稿";
+  const status = storageFailure ? "存储故障" : compacting ? compactLabel :
+    state.pendingApprovals.has(sessionID) ? "等待审批" : busy ? "运行中" : pending ? "等待处理" : sessionID ? "空闲" : "草稿";
   const rows = [
     ["会话", session ? sessionDisplayName(session) : "未选择"],
     ["状态", session ? status : "未选择"],
@@ -1621,7 +1625,13 @@ function loadProjection(projection) {
   const sessionID = projection.session_id;
   const sequence = Number(projection.latest_sequence || 0);
   applyManualCompaction(sessionID, projection.manual_compacting, sequence, projection.manual_compaction);
-  state.lastSequence.set(sessionID, Math.max(sequence, state.lastSequence.get(sessionID) || 0));
+  // Do not resurrect a request already resolved while session.read was in flight.
+  if (sequence < (state.lastSequence.get(sessionID) || 0)) {
+    renderApproval();
+    return;
+  }
+  state.lastSequence.set(sessionID, sequence);
+  setApproval(sessionID, projection.pending_approval);
   const turns = projection.turns || [];
   const activeTurn = [...turns]
     .reverse()
@@ -1632,7 +1642,7 @@ function loadProjection(projection) {
   const runtimeBusy = ["running_model", "waiting_approval", "running_tool"].includes(
     state.selectedSession?.runtime_state,
   );
-  if (runtimeBusy) state.busySessions.add(sessionID);
+  if (runtimeBusy || state.pendingApprovals.has(sessionID)) state.busySessions.add(sessionID);
   else state.busySessions.delete(sessionID);
 }
 
@@ -2171,8 +2181,6 @@ async function selectSession(sessionID) {
     loadProjection(result.projection);
     syncCredentialRequest(state.selectedSession);
     state.attentionSessions.delete(sessionID);
-    elements.approvalPanel.hidden = true;
-    state.pendingApproval = null;
     renderMessages(result.messages || []);
     updateControls();
     renderSessionList();
@@ -2210,10 +2218,9 @@ function createSession() {
   state.selectedSkills.clear();
   if (state.skillCatalog) renderSkills(state.skillCatalog);
   state.permissionGrants = [];
-  state.pendingApproval = null;
+  renderApproval();
   state.credentialRequest = null;
   state.renamingSessionID = null;
-  elements.approvalPanel.hidden = true;
   chatView.open(null);
   cancelSessionRename();
   closeSessionMenu();
@@ -2541,28 +2548,46 @@ async function switchSandbox(mode) {
 }
 
 async function resolveApproval(decision) {
-  const approval = state.pendingApproval;
-  if (!approval || approval.sessionID !== selectedSessionID()) return;
-  for (const button of elements.approvalPanel.querySelectorAll("button")) button.disabled = true;
+  const sessionID = selectedSessionID();
+  const approval = state.pendingApprovals.get(sessionID);
+  if (!approval || approval.submitting) return;
+  approval.submitting = true;
+  renderApproval();
   try {
     await rpc("approval.resolve", {
-      session_id: approval.sessionID,
-      approval_request_id: approval.requestID,
+      session_id: sessionID,
+      approval_request_id: approval.payload.request_id,
       decision,
     });
+    if (state.pendingApprovals.get(sessionID) === approval) setApproval(sessionID, null);
   } catch (error) {
+    if (state.pendingApprovals.get(sessionID) !== approval) return;
+    approval.submitting = false;
+    if (sessionID !== selectedSessionID()) return;
     showToast(`审批失败：${error.message}`);
-    for (const button of elements.approvalPanel.querySelectorAll("button")) button.disabled = false;
+    renderApproval();
+    await selectSession(sessionID);
   }
 }
 
-function showApproval(sessionID, payload) {
-  state.pendingApproval = { sessionID, requestID: payload.request_id };
-  if (sessionID !== selectedSessionID()) {
-    state.attentionSessions.add(sessionID);
-    renderSessionList();
+function setApproval(sessionID, payload) {
+  const current = state.pendingApprovals.get(sessionID);
+  if (!payload?.request_id) state.pendingApprovals.delete(sessionID);
+  else if (current?.payload.request_id !== payload.request_id) {
+    state.pendingApprovals.set(sessionID, { payload, submitting: false });
+  }
+  if (sessionID === selectedSessionID()) renderApproval();
+}
+
+function renderApproval() {
+  const approval = state.pendingApprovals.get(selectedSessionID());
+  if (!approval) {
+    elements.approvalPanel.hidden = true;
+    elements.approvalTitle.textContent = "";
+    elements.approvalDetails.textContent = "";
     return;
   }
+  const { payload } = approval;
   elements.approvalTitle.textContent = payload.description || `${payload.tool_name}: ${payload.action}`;
   const details = payload.details || {};
   if (details.patch_preview) {
@@ -2579,7 +2604,7 @@ function showApproval(sessionID, payload) {
   } else {
     elements.approvalDetails.textContent = payload.resource || "";
   }
-  for (const button of elements.approvalPanel.querySelectorAll("button")) button.disabled = false;
+  for (const button of elements.approvalPanel.querySelectorAll("button")) button.disabled = approval.submitting;
   elements.approvalPanel.hidden = false;
 }
 
@@ -2755,10 +2780,7 @@ function applyItemEvent(event, status) {
 async function handleTerminalEvent(event, tone, detail) {
   const sessionID = event.session_id;
   state.busySessions.delete(sessionID);
-  if (sessionID === selectedSessionID()) {
-    elements.approvalPanel.hidden = true;
-    state.pendingApproval = null;
-  }
+  setApproval(sessionID, null);
   addActivity(eventLabel(sessionID, detail), "", tone);
   updateControls();
   renderSessionList();
@@ -2848,15 +2870,14 @@ async function handleEvent(event) {
       );
       break;
     case "approval.requested":
-      showApproval(sessionID, payload);
+      state.busySessions.add(sessionID);
+      setApproval(sessionID, payload);
       addActivity(eventLabel(sessionID, "等待审批"), payload.description || payload.tool_name, "warning");
       break;
     case "approval.resolved":
-      if (sessionID === selectedSessionID()) {
-        elements.approvalPanel.hidden = true;
-        state.pendingApproval = null;
+      if (state.pendingApprovals.get(sessionID)?.payload.request_id === payload.request_id) {
+        setApproval(sessionID, null);
       }
-      state.attentionSessions.delete(sessionID);
       addActivity(eventLabel(sessionID, "审批已处理"), payload.decision, "neutral");
       break;
     case "turn.error":
@@ -2981,6 +3002,7 @@ async function handleEvent(event) {
       addActivity(eventLabel(sessionID, "等待计划修改"), payload.plan_id, "warning");
       break;
     case "turn.aborted":
+      setApproval(sessionID, null);
       state.busySessions.delete(sessionID);
       if (sessionID === selectedSessionID()) {
         state.selectedSession.pending_turn_id = null;

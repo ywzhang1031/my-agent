@@ -70,6 +70,7 @@ from .runtime import (
     InterruptTurn,
     ResolveApproval,
     RuntimeEvent,
+    RuntimeState,
     StartTurn,
 )
 from .session import SessionState, normalize_session_title
@@ -355,14 +356,21 @@ class AgentService:
     def projection(self, session_id: str) -> dict:
         with self._lock:
             handle = self._sessions.get(session_id)
+        # A durable approval.requested event is history, not a live authorization.
+        pending = None
         if handle is not None:
             with handle.lock:
-                return handle.projection.to_dict()
-        projection = SessionProjection(session_id)
-        if self._event_store is not None:
-            for event in self._event_store.replay(session_id):
-                projection.apply(event)
-        return projection.to_dict()
+                snapshot = handle.projection.to_dict()
+                if not handle.closed and handle.runtime.state == RuntimeState.WAITING_APPROVAL:
+                    pending = handle.runtime.pending_approval()
+        else:
+            projection = SessionProjection(session_id)
+            if self._event_store is not None:
+                for event in self._event_store.replay(session_id):
+                    projection.apply(event)
+            snapshot = projection.to_dict()
+        snapshot["pending_approval"] = copy.deepcopy(pending.to_dict()) if pending else None
+        return snapshot
 
     def inspect_context(self, session_id: str):
         handle = self._handle(session_id)

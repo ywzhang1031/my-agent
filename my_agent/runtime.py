@@ -128,12 +128,18 @@ class RuntimeApprovalBroker:
             raise RuntimeError("approval resolved without a decision")
         return ApprovalOutcome(decision, "prompt")
 
+    def pending_request(self) -> PermissionRequest | None:
+        with self._lock:
+            pending = self._pending
+            return pending.request if pending is not None and pending.decision is None else None
+
     def resolve(self, request_id: str, decision: ApprovalDecision) -> None:
         if not isinstance(decision, ApprovalDecision):
             raise TypeError("approval decision must be an ApprovalDecision")
         with self._lock:
             pending = self._pending
-            if pending is None or pending.request.request_id != request_id:
+            # The worker may not have woken up yet when another tab responds.
+            if pending is None or pending.decision is not None or pending.request.request_id != request_id:
                 raise ValueError(f"approval request is not pending: {request_id}")
             pending.decision = decision
             pending.ready.set()
@@ -235,6 +241,14 @@ class AgentRuntime:
         if self.session.pending_turn is not None:
             raise RuntimeError("cannot switch sandbox while a turn is pending")
         self.loop.switch_sandbox(mode)
+
+    def pending_approval(self) -> PermissionRequest | None:
+        if not isinstance(self._approvals, RuntimeApprovalBroker):
+            return None
+        with self._lock:
+            if self._cancel_event is None or self._cancel_event.is_set():
+                return None
+            return self._approvals.pending_request()
 
     def permission_grants(self) -> tuple[ApprovalGrant, ...]:
         if not isinstance(self._approvals, RuntimeApprovalBroker):

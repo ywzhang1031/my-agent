@@ -72,6 +72,7 @@ from my_agent.runtime import (
     AgentRuntime,
     InterruptTurn,
     ResolveApproval,
+    RuntimeApprovalBroker,
     RuntimeState,
     StartTurn,
 )
@@ -992,6 +993,21 @@ class MyAgentTests(unittest.TestCase):
                 trajectory["turns"][0]["plan_events"][-1]["event"],
                 "plan_revision_requested",
             )
+
+    def test_pending_approval_accepts_only_the_first_decision(self):
+        broker = RuntimeApprovalBroker()
+        request = PermissionRequest("edit", "app.py", "edit app.py")
+
+        def respond_twice_before_worker_resumes():
+            self.assertEqual(broker.pending_request(), request)
+            broker.resolve(request.request_id, ApprovalDecision.DENY)
+            self.assertIsNone(broker.pending_request())
+            with self.assertRaisesRegex(ValueError, "not pending"):
+                broker.resolve(request.request_id, ApprovalDecision.ALLOW_SESSION)
+
+        outcome = broker.authorize(request, cancel_event=None, on_waiting=respond_twice_before_worker_resumes)
+        self.assertEqual(outcome.decision, ApprovalDecision.DENY)
+        self.assertEqual(broker.grants(), ())
 
     def test_agent_runtime_waits_for_patch_approval_then_resumes_same_turn(self):
         with tempfile.TemporaryDirectory() as tmpdir:

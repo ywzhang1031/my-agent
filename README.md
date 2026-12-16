@@ -237,6 +237,11 @@ control plane 提供：
 durable events 放入该 subscription，再开始 fan-out 新事件。`session.read` 同时返回服务端维护的
 `turn -> item` projection，用于刷新后恢复未完成视图。
 
+`session.read` 的 `projection.pending_approval` 只返回当前运行时仍在等待的工具审批，其他时候为
+`null`。切换主聊、重新打开侧聊或刷新页面时，Web 按会话恢复同一请求及其补丁或命令预览。
+多个页面同时处理时，只有第一个决定生效。审批不写入浏览器草稿；服务进程重启后，历史
+`approval.requested` 事件只供回溯，不会重新弹出可操作的旧请求或自动执行工具。
+
 stdio transport 适合本地 UI 子进程并持有一个连接级 subscription；local Web transport 为每个页面
 提供独立 long-poll subscription。它们仍只服务本地进程，不提供远程用户鉴权；未来换成
 WebSocket/SSE 时可以继续复用同一 AppServer、subscription 和 projection 边界。

@@ -1,13 +1,108 @@
 // Requires Playwright on NODE_PATH; the fixture never calls a model API.
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
-const { mkdirSync } = require('node:fs');
+const { existsSync, mkdirSync, readFileSync } = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright');
 
+async function checkApprovals(context, url, errors) {
+  const page = await context.newPage();
+  const peer = await context.newPage();
+  const decisions = [];
+  for (const tab of [page, peer]) {
+    tab.on('pageerror', error => errors.push(error.message));
+    tab.on('request', req => {
+      if (!req.url().endsWith('/api/rpc')) return;
+      const { method, params } = req.postDataJSON();
+      if (method === 'approval.resolve') decisions.push(params);
+    });
+    await tab.goto(url);
+    await tab.waitForFunction(() => state.selectedSession && !elements.promptInput.disabled);
+  }
+  const workspace = await page.evaluate(() => bootstrap.workspace);
+  const file = name => path.join(workspace, name + '.txt');
+  const request = async (tab, name) => {
+    if (tab === page || tab === peer) {
+      await tab.click('#new-session');
+      await tab.click('.mode-button[data-mode-id="build"]');
+    }
+    await tab.fill('#prompt-input', name);
+    await tab.click('#send-prompt');
+    await tab.waitForSelector('#approval-panel');
+    assert.match(await tab.innerText('#approval-details'), new RegExp(name));
+    assert(!existsSync(file(name)));
+    return tab.evaluate(async () => {
+      const sessionID = selectedSessionID();
+      const { projection } = await rpc('session.read', { session_id: sessionID });
+      return { sessionID, requestID: projection.pending_approval.request_id };
+    });
+  };
+  const select = async (tab, approval) => {
+    await tab.click('.session-item[data-session-id="' + approval.sessionID + '"]');
+    await tab.waitForFunction(id => selectedSessionID() === id, approval.sessionID);
+  };
+  const panel = tab => tab.evaluate(() => {
+    const sessionID = selectedSessionID();
+    if (elements.approvalPanel.hidden) return null;
+    return { sessionID, requestID: state.pendingApprovals.get(sessionID).payload.request_id };
+  });
+  const a = await request(page, 'approval-a');
+  const b = await request(peer, 'approval-b');
+  const sequence = await peer.evaluate(async id =>
+    (await rpc('session.read', { session_id: id })).projection.latest_sequence, b.sessionID);
+  await page.waitForFunction(([id, seq]) => state.lastSequence.get(id) >= seq, [b.sessionID, sequence]);
+  const foreground = await panel(page);
+  await select(page, b);
+  const switched = await panel(page);
+  await select(page, a);
+  const returned = await panel(page);
+  await peer.reload();
+  await peer.waitForFunction(() => state.selectedSession);
+  if (await peer.evaluate(() => selectedSessionID()) !== b.sessionID) await select(peer, b);
+  assert.deepEqual({ foreground, switched, returned, reloaded: await panel(peer) },
+    { foreground: a, switched: b, returned: a, reloaded: b });
+  assert.deepEqual(decisions, []);
+  assert.match(await page.innerText('#approval-details'), /approval-a/);
+  assert.match(await peer.innerText('#approval-details'), /approval-b/);
+  await page.click('[data-approval="allow_once"]');
+  await page.waitForSelector('#prompt-input:enabled');
+  assert.equal(readFileSync(file('approval-a'), 'utf8').trim(), 'approval-a');
+  await select(page, b);
+  assert.deepEqual(await panel(page), b);
+  const waiting = await page.evaluate(async id =>
+    (await rpc('session.read', { session_id: id })).projection, b.sessionID);
+  await peer.click('[data-approval="deny"]');
+  await page.waitForSelector('#prompt-input:enabled');
+  assert.equal(await panel(page), null);
+  // Deliver the old snapshot after the other tab's decision and the terminal event.
+  await page.evaluate(snapshot => loadProjection(snapshot), waiting);
+  assert.equal(await panel(page), null);
+  assert(await page.isEnabled('#prompt-input'));
+  assert(!existsSync(file('approval-b')));
+  await select(page, a);
+  await page.evaluate(() => openSide({ message_index: 0, start: 0, length: 8 }));
+  const frame = async () => (await page.waitForSelector('#side-frame iframe')).contentFrame();
+  const side = await request(await frame(), 'approval-side');
+  await select(page, b);
+  await select(page, a);
+  await page.click('#dock-chat');
+  await page.click('#side-threads [data-session-id="' + side.sessionID + '"]');
+  const restored = await frame();
+  await restored.waitForSelector('#approval-panel');
+  assert.deepEqual(await panel(restored), side);
+  assert.equal(await panel(page), null);
+  await restored.click('[data-approval="deny"]');
+  await restored.waitForSelector('#prompt-input:enabled');
+  assert(!existsSync(file('approval-side')));
+  assert.deepEqual(decisions, [[a, 'allow_once'], [b, 'deny'], [side, 'deny']].map(([approval, decision]) =>
+    ({ session_id: approval.sessionID, approval_request_id: approval.requestID, decision })));
+  await peer.close();
+  await page.close();
+}
+
 (async () => {
   const root = path.resolve(__dirname, '..');
-  const child = spawn(path.join(root, '.venv/bin/python'), ['tests/web_fixture.py', '--gate-compaction'], {
+  const child = spawn(path.join(root, '.venv/bin/python'), ['tests/web_fixture.py', '--gate-compaction', '--approvals'], {
     cwd: root, env: { ...process.env, PYTHONPATH: root }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   let browser;
@@ -544,8 +639,9 @@ const { chromium } = require('playwright');
     await side.getByRole('button', { name: '回到原文' }).click();
     await page.waitForFunction(() => !document.body.classList.contains('inspector-open') &&
       CSS.highlights.get('source-pulse')?.values().next().value?.toString() === 'beta');
+    await checkApprovals(context, url, errors);
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, realModelCalls: 0, checks: ['draft', 'double-send', 'title', 'reload', 'same-id-retry', 'verification', 'project-rules', 'project-memory', 'skill-catalog', 'manual-skill', 'model-skill', 'skill-expiry', 'mobile', 'focused-compact', 'legacy-compact-guard', 'slash-status', 'slash-settings', 'persisted-compact-summary', 'cross-tab-compaction', 'scoped-compaction-cancel', 'linked-side-chat'], screenshots: out }));
+    console.log(JSON.stringify({ passed: true, realModelCalls: 0, checks: ['draft', 'double-send', 'title', 'reload', 'same-id-retry', 'verification', 'project-rules', 'project-memory', 'skill-catalog', 'manual-skill', 'model-skill', 'skill-expiry', 'mobile', 'focused-compact', 'legacy-compact-guard', 'slash-status', 'slash-settings', 'persisted-compact-summary', 'cross-tab-compaction', 'scoped-compaction-cancel', 'linked-side-chat', 'approval-recovery'], screenshots: out }));
   } catch (error) {
     if (page) console.error(await page.evaluate(() => ({ session: state.selectedSession, toast: elements.toast.textContent, activities: state.activities })));
     const side = page?.frames().find(frame => new URL(frame.url()).pathname === '/side');
