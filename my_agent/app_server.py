@@ -106,7 +106,8 @@ class AppServer:
             return self._handle_request(request)
         requests = RequestStore(self.session_store.database)
         try:
-            previous = requests.begin(request, scope=str(self.workspace) if request.method.startswith("memory.") else None)
+            scoped = request.method.startswith(("memory.", "session.side."))
+            previous = requests.begin(request, scope=str(self.workspace) if scoped else None)
             if previous is not None:
                 return previous
             response = self._handle_request(request)
@@ -179,6 +180,8 @@ class AppServer:
         return {
             "session.create": self._create_session,
             "session.side.inspect": self._inspect_side,
+            "session.side.archive": self._archive_side,
+            "session.side.delete": self._delete_side,
             "session.list": self._list_sessions,
             "session.read": self._read_session,
             "verification.read": self._read_verification,
@@ -325,6 +328,39 @@ class AppServer:
             )
         return {"session": self._active_session_to_dict(state.session_id)}
 
+    def _detach_side(self, params: dict[str, Any]) -> SessionState:
+        sid = self._required_string(params, "session_id")
+        parent = self._required_string(params, "parent_session_id")
+        state = self.session_store.load(sid, recover=False)
+        self._require_workspace(state)
+        if state.parent_session_id != parent or state.session_id != sid:
+            raise ValueError("side chat does not belong to this main session")
+        if state.pending_turn:
+            raise RuntimeError("请先结束侧聊中的任务或处理未完成的回合")
+        if self.agent_service.has_session(sid):
+            self.agent_service.unregister(sid, only_if_idle=True)
+            state = self.session_store.load(sid, recover=False)
+        return state
+
+    def _archive_side(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._check_params(params, required={"session_id", "parent_session_id", "archived"})
+        if not isinstance(params["archived"], bool):
+            raise ValueError("archived must be a boolean")
+        with self._lifecycle_lock:
+            state = self._detach_side(params)
+            state.archived = params["archived"]
+            self.session_store.save(state, touch_updated_at=False)
+        return {"session_id": state.session_id, "archived": state.archived}
+
+    def _delete_side(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._check_params(params, required={"session_id", "parent_session_id", "confirm"})
+        if params["confirm"] is not True:
+            raise ValueError("side chat deletion requires explicit confirmation")
+        with self._lifecycle_lock:
+            state = self._detach_side(params)
+            cleaned = self.session_store.delete_side(state)
+        return {"session_id": state.session_id, "deleted": True, "traces_removed": cleaned}
+
     def _list_sessions(self, params: dict[str, Any]) -> dict[str, Any]:
         self._check_params(params)
         sessions = []
@@ -332,7 +368,10 @@ class AppServer:
             if Path(summary.workspace).expanduser().resolve() != self.workspace:
                 continue
             item = asdict(summary)
-            item["active"] = self.agent_service.has_session(summary.session_id)
+            activity = self.agent_service.session_activity(summary.session_id)
+            item["active"] = activity != "inactive"
+            if summary.parent_session_id:
+                item["runtime_state"] = activity
             sessions.append(item)
         return {"sessions": sessions}
 
@@ -770,6 +809,7 @@ class AppServer:
             "title": state.title,
             "workspace": state.workspace,
             "parent_session_id": state.parent_session_id,
+            "archived": state.archived,
             "fork_message_count": state.fork_message_count,
             "finished_message_count": state.finished_message_count(),
             "created_at": state.created_at,

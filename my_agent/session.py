@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import secrets
 from dataclasses import asdict, dataclass, field
@@ -103,6 +104,7 @@ class SessionState:
     parent_session_id: str | None = None
     fork_message_count: int = 0
     fork_anchor: ForkAnchor | None = None
+    archived: bool = False
 
     def fork_boundary(self, anchor: ForkAnchor) -> int:
         if anchor.message_index >= self.finished_message_count():
@@ -159,6 +161,9 @@ class SessionSummary:
     message_count: int
     parent_session_id: str | None = None
     fork_anchor: ForkAnchor | None = None
+    archived: bool = False
+    has_pending_turn: bool = False
+    has_proposed_plan: bool = False
 
 
 class SessionStore:
@@ -274,8 +279,57 @@ class SessionStore:
                 message_count=len(metadata["messages"]),
                 parent_session_id=metadata.get("parent_session_id"),
                 fork_anchor=ForkAnchor.parse(metadata.get("fork_anchor")),
+                archived=metadata.get("archived", False),
+                has_pending_turn=metadata.get("pending_turn") is not None,
+                has_proposed_plan=(metadata.get("proposed_plan") or {}).get("status") == "proposed",
             ))
         return sorted(sessions, key=lambda item: item.updated_at, reverse=True)
+
+    def delete_side(self, state: SessionState) -> bool:
+        """Remove one idle child. Report separately if its trace files need cleanup."""
+        if not state.parent_session_id or state.pending_turn:
+            raise ValueError("only an idle side chat can be deleted")
+        sid = state.session_id
+        folder = self._session_dir(sid)
+        if folder.is_symlink():
+            raise ValueError("refusing a symlinked session directory")
+        with self.database.transaction() as connection:
+            deleted = connection.execute(
+                "DELETE FROM sessions WHERE session_id=? AND revision=? "
+                "AND json_extract(data, '$.parent_session_id')=?",
+                (sid, state.revision, state.parent_session_id),
+            )
+            if deleted.rowcount != 1:
+                raise RevisionConflict(f"stale side chat: {sid}")
+            for table in ("events", "event_cursors", "tool_attempts", "tool_outputs"):
+                connection.execute(f"DELETE FROM {table} WHERE session_id=?", (sid,))
+            # Keep request fingerprints so replaying an old create cannot recreate the chat.
+            connection.execute(
+                "UPDATE rpc_requests SET response=NULL WHERE json_extract(response, '$.result.session.session_id')=?",
+                (sid,),
+            )
+        # The database is authoritative. Never recursively remove a session directory.
+        try:
+            fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        try:
+            for name in (state.trace_path.name, state.trajectory_path.name):
+                try:
+                    os.unlink(name, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+        try:
+            folder.rmdir()
+        except OSError:
+            pass  # Unrelated files belong to the user.
+        return True
 
     def _session_dir(self, session_id: str) -> Path:
         if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", session_id):
@@ -298,6 +352,7 @@ def session_from_dict(metadata: dict[str, Any], session_dir: Path, *, revision: 
         parent_session_id=metadata.get("parent_session_id"),
         fork_message_count=metadata.get("fork_message_count", 0),
         fork_anchor=ForkAnchor.parse(metadata.get("fork_anchor")),
+        archived=metadata.get("archived", False),
         messages=messages,
         context_summary=metadata.get("context_summary", ""),
         summarized_message_count=int(metadata.get("summarized_message_count", 0)),
@@ -328,6 +383,7 @@ def session_to_dict(state: SessionState) -> dict[str, Any]:
         "parent_session_id": state.parent_session_id,
         "fork_message_count": state.fork_message_count,
         "fork_anchor": asdict(state.fork_anchor) if state.fork_anchor else None,
+        "archived": state.archived,
         "workspace": state.workspace,
         "created_at": state.created_at,
         "updated_at": state.updated_at,

@@ -83,6 +83,17 @@ async function checkApprovals(context, url, errors) {
   await page.evaluate(() => openSide({ message_index: 0, start: 0, length: 8 }));
   const frame = async () => (await page.waitForSelector('#side-frame iframe')).contentFrame();
   const side = await request(await frame(), 'approval-side');
+  await page.locator('.thread-link').filter({ hasText: 'approval-side' }).getByText('待审批').waitFor();
+  await page.getByRole('button', {name:'管理「approval-side」'}).click();
+  assert(await page.isDisabled('#side-actions [data-action="archive"]'));
+  assert(await page.isDisabled('#side-actions [data-action="delete"]'));
+  await page.keyboard.press('Escape');
+  assert.equal(await page.evaluate(async ([id, parent]) => {
+    try {
+      await rpc('session.side.delete', { session_id: id, parent_session_id: parent, confirm: true });
+      return 'accepted';
+    } catch (error) { return error.code; }
+  }, [side.sessionID, a.sessionID]), 'conflict');
   await select(page, b);
   await select(page, a);
   await page.click('#dock-chat');
@@ -93,11 +104,69 @@ async function checkApprovals(context, url, errors) {
   assert.equal(await panel(page), null);
   await restored.click('[data-approval="deny"]');
   await restored.waitForSelector('#prompt-input:enabled');
+  await page.locator('.thread-link').filter({ hasText: 'approval-side' }).getByText('已完成').waitFor();
   assert(!existsSync(file('approval-side')));
   assert.deepEqual(decisions, [[a, 'allow_once'], [b, 'deny'], [side, 'deny']].map(([approval, decision]) =>
     ({ session_id: approval.sessionID, approval_request_id: approval.requestID, decision })));
   await peer.close();
   await page.close();
+}
+
+async function checkSideManagement(page, parentID, sideID, out) {
+  const threads = page.locator('#side-threads');
+  const link = page.locator('.thread-link').filter({ hasText: '复核成本' });
+  const row = threads.locator('.side-row').filter({ has: page.locator('[data-session-id="' + sideID + '"]') });
+  const menu = page.locator('#side-actions');
+  const dialog = page.locator('#side-dialog');
+  const action = async name => {
+    await row.locator('.side-more').click();
+    await menu.locator('[data-action="' + name + '"]').click();
+  };
+  const read = id => page.evaluate(async id => (await rpc('session.read', { session_id: id })).messages, id);
+  const main = await read(parentID);
+  const child = await read(sideID);
+  const side = page.frameLocator('#side-frame iframe');
+  await page.locator('#side-toggle').click();
+  await side.locator('#prompt-input').fill('保留到恢复');
+  await action('rename');
+  await dialog.getByLabel('侧聊名称').fill('复核成本');
+  await dialog.getByText('保存').click();
+  await link.waitFor({state:'attached'});
+  await side.locator('#session-title-text').getByText('复核成本', { exact: true }).waitFor();
+  await action('archive');
+  await link.waitFor({state:'detached'});
+  await page.locator('#side-frame iframe').waitFor({state:'detached'});
+  await page.reload();
+  await page.waitForFunction(id => selectedSessionID() === id, parentID);
+  await page.click('#side-toggle');
+  assert.equal(await threads.locator('#side-current .side-thread').count(), 2);
+  await threads.locator('#side-archive summary').click();
+  await row.getByText('已归档', {exact:true}).waitFor();
+  await page.screenshot({ path: path.join(out, 'mobile-side-archive.png') });
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await action('archive');
+  await link.waitFor({state:'attached'});
+  await row.locator('.side-thread').click();
+  await side.locator('#prompt-input:enabled').waitFor();
+  assert.equal(await side.locator('#prompt-input').inputValue(), '保留到恢复');
+  assert.deepEqual(await read(sideID), child);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await action('delete');
+  await dialog.getByText('取消').click();
+  assert.deepEqual(await read(sideID), child);
+  await action('delete');
+  await dialog.getByText('确认删除').click();
+  await row.waitFor({state:'detached'});
+  assert.equal(await link.count(), 0);
+  assert.equal(await threads.locator('.side-thread').count(), 2);
+  assert.equal(await page.locator('#side-frame iframe').count(), 0);
+  assert.deepEqual(await read(parentID), main);
+  assert(!await page.evaluate(() => JSON.stringify(localStorage).includes('保留到恢复')));
+  await page.reload();
+  await page.waitForFunction(id => selectedSessionID() === id, parentID);
+  assert.equal(await page.locator('.thread-link').count(), 2);
+  await page.locator('.thread-link').filter({ hasText: '有没有其他选择' }).click();
+  await side.locator('#conversation').getByText('有没有其他选择？', {exact:true}).waitFor();
 }
 
 (async () => {
@@ -613,7 +682,7 @@ async function checkApprovals(context, url, errors) {
     await page.waitForFunction(id => selectedSessionID() === id, parentID);
     await page.locator('#dock-chat').click();
     const threads = page.locator('#side-threads');
-    assert.equal(await threads.locator('button').count(), 3);
+    assert.equal(await threads.locator('.side-thread').count(), 3);
     await threads.getByText('成本是怎么算的？', {exact: true}).click();
     await page.waitForFunction(() => {
       const r = CSS.highlights.get('source-pulse')?.values().next().value;
@@ -639,9 +708,10 @@ async function checkApprovals(context, url, errors) {
     await side.getByRole('button', { name: '回到原文' }).click();
     await page.waitForFunction(() => !document.body.classList.contains('inspector-open') &&
       CSS.highlights.get('source-pulse')?.values().next().value?.toString() === 'beta');
+    await checkSideManagement(page, parentID, sideID, out);
     await checkApprovals(context, url, errors);
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, realModelCalls: 0, checks: ['draft', 'double-send', 'title', 'reload', 'same-id-retry', 'verification', 'project-rules', 'project-memory', 'skill-catalog', 'manual-skill', 'model-skill', 'skill-expiry', 'mobile', 'focused-compact', 'legacy-compact-guard', 'slash-status', 'slash-settings', 'persisted-compact-summary', 'cross-tab-compaction', 'scoped-compaction-cancel', 'linked-side-chat', 'approval-recovery'], screenshots: out }));
+    console.log(JSON.stringify({ passed: true, realModelCalls: 0, checks: ['draft', 'double-send', 'title', 'reload', 'same-id-retry', 'verification', 'project-rules', 'project-memory', 'skill-catalog', 'manual-skill', 'model-skill', 'skill-expiry', 'mobile', 'focused-compact', 'legacy-compact-guard', 'slash-status', 'slash-settings', 'persisted-compact-summary', 'cross-tab-compaction', 'scoped-compaction-cancel', 'linked-side-chat', 'side-management', 'approval-recovery'], screenshots: out }));
   } catch (error) {
     if (page) console.error(await page.evaluate(() => ({ session: state.selectedSession, toast: elements.toast.textContent, activities: state.activities })));
     const side = page?.frames().find(frame => new URL(frame.url()).pathname === '/side');

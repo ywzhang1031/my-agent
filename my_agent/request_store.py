@@ -13,6 +13,7 @@ MUTATING_METHODS = frozenset({
     "model.switch", "mode.switch", "permission.switch", "sandbox.switch",
     "approval.resolve", "provider.credential.set", "context.compact", "context.compact.cancel",
     "memory.add", "memory.delete",
+    "session.side.archive", "session.side.delete",
 })
 
 

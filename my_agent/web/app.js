@@ -265,6 +265,11 @@ function createChatView(workspace, input, box) {
     restorePosition();
   }
 
+  function forget(key) {
+    write(drafts + key, null);
+    write(positions + key, null);
+  }
+
   input.addEventListener("input", () => save(true));
   for (const name of ["selectionchange", "select", "keyup", "scroll", "blur"]) {
     input.addEventListener(name, () => save());
@@ -272,7 +277,7 @@ function createChatView(workspace, input, box) {
   box.addEventListener("scroll", savePosition);
   new ResizeObserver(restorePosition).observe(box);
   window.addEventListener("pagehide", () => { save(); savePosition(); });
-  return { open, adopt, accepted, setText, sideDrafts, restorePosition,
+  return { open, adopt, accepted, setText, sideDrafts, restorePosition, forget,
     follow() { if (readingTop === null) restorePosition(); } };
 }
 
@@ -321,8 +326,16 @@ function sideThreads() {
   return parent ? state.sessions.filter(s => s.parent_session_id === parent) : [];
 }
 
+function closeSideFrame() {
+  document.querySelector("#side-frame").replaceChildren();
+  dockParent = null;
+  dockAnchor = null;
+  dockSession = null;
+}
+
 function openSide(anchor, sessionID = null) {
   if (sideClient || elements.dockChat.disabled) return;
+  if (sessionID && sessionSummary(sessionID)?.archived) return;
   if (!sessionID || sessionID !== dockSession) {
     const frame = document.createElement("iframe");
     frame.title = "独立侧聊";
@@ -473,18 +486,148 @@ function bindSelection() {
   };
 }
 
+function sideStatus(session) {
+  if (!session.session_id) return "";
+  if (session.archived) return "已归档";
+  const live = {
+    running_model: "运行中", running_tool: "运行中", waiting_approval: "待审批",
+    compacting: "压缩中", storage_error: "存储异常",
+  }[session.runtime_state];
+  if (live) return live;
+  if (session.has_pending_turn) return "待处理";
+  if (session.has_proposed_plan) return "待确认计划";
+  return "已完成";
+}
+
+function sideMarker(status) {
+  const label = document.createElement("small");
+  label.className = "side-status";
+  label.textContent = status;
+  if (["待审批", "待处理", "待确认计划", "存储异常"].includes(status)) label.dataset.tone = "attention";
+  if (["运行中", "压缩中"].includes(status)) label.dataset.tone = "busy";
+  return label;
+}
+
+// Cross-tab messages invalidate the list only. The server owns membership and actions.
+const sideChanges = !sideClient && typeof BroadcastChannel !== "undefined"
+  ? new BroadcastChannel("my-agent:side:" + bootstrap?.workspace) : null;
+
+async function changeSide(session, action, title) {
+  const id = session.session_id;
+  const parentID = session.parent_session_id;
+  if (selectedSessionID() !== parentID) throw new Error("请回到原主聊后重试");
+  if (!id) {
+    const key = sideDraftKey(parentID, session.fork_anchor);
+    if (!dockSession && dockAnchor && key === sideDraftKey(dockParent, dockAnchor)) closeSideFrame();
+    chatView.forget(key);
+    renderSideThreads();
+    return;
+  }
+  if (action === "rename") {
+    if (!session.active) await rpc("session.resume", { session_id: id });
+    await saveSessionTitle(id, title);
+  } else {
+    const method = action === "delete" ? "session.side.delete" : "session.side.archive";
+    if (!supportedMethods.has(method)) throw new Error("请重启 Agent 服务并刷新页面以启用侧聊管理");
+    const target = { session_id: id, parent_session_id: parentID };
+    if (action === "delete") {
+      const result = await rpc(method, { ...target, confirm: true });
+      if (!result.traces_removed) showToast("侧聊已删除，但本地轨迹文件未能全部清理");
+    } else {
+      await rpc(method, { ...target, archived: !session.archived });
+    }
+    if (dockSession === id) closeSideFrame();
+    if (action === "delete") chatView.forget("session:" + id);
+    sideChanges?.postMessage(parentID);
+  }
+  await refreshSessions();
+}
+
+function editSide(session, action) {
+  const dialog = document.querySelector("#side-dialog");
+  const input = dialog.querySelector("input");
+  const error = dialog.querySelector("#side-error");
+  const cancel = dialog.querySelector('[type="button"]');
+  const submit = dialog.querySelector('[type="submit"]');
+  const deleting = action === "delete";
+  const name = sessionDisplayName(session);
+  dialog.querySelector("strong").textContent = deleting ? "删除" + (session.session_id ? "侧聊" : "草稿") + "？" : "重命名侧聊";
+  input.hidden = deleting;
+  input.value = deleting ? "" : name;
+  const warning = dialog.querySelector("#side-warning");
+  warning.hidden = !deleting;
+  warning.textContent = session.session_id
+    ? "将永久删除「" + name + "」的对话、工具输出和轨迹。主聊不受影响，已修改的文件不会回滚。"
+    : "将删除选区「" + (sourceRange(session.fork_anchor)?.toString() || "").slice(0, 80) + "」的本地草稿。";
+  error.hidden = true;
+  submit.textContent = deleting ? "确认删除" : "保存";
+  submit.classList.toggle("danger", deleting);
+  cancel.onclick = () => dialog.close();
+  dialog.oncancel = event => { if (submit.disabled) event.preventDefault(); };
+  dialog.querySelector("form").onsubmit = async event => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    const title = input.value.trim();
+    try {
+      const invalid = !deleting && validateSessionTitle(title);
+      if (invalid) throw new Error(invalid);
+      submit.disabled = cancel.disabled = true;
+      await changeSide(session, action, title);
+      dialog.close();
+    } catch (err) {
+      error.textContent = err.message;
+      error.hidden = false;
+    } finally {
+      submit.disabled = cancel.disabled = false;
+    }
+  };
+  dialog.showModal();
+  if (deleting) cancel.focus();
+  else { input.focus(); input.select(); }
+}
+
+function sideMenu(session, anchor) {
+  const menu = document.querySelector("#side-actions");
+  const blocked = session.has_pending_turn || ["running_model", "running_tool", "compacting",
+    "waiting_approval", "storage_error"].includes(session.runtime_state);
+  for (const button of menu.querySelectorAll("button")) {
+    const action = button.dataset.action;
+    button.hidden = action === "rename" ? !session.session_id || session.archived :
+      action === "archive" && !session.session_id;
+    if (action === "archive") button.textContent = session.archived ? "恢复" : "归档";
+    if (action === "delete") button.textContent = session.session_id ? "删除" : "删除草稿";
+    button.disabled = action !== "rename" && Boolean(blocked);
+    button.title = button.disabled ? "请先处理侧聊中的任务" : "";
+    button.onclick = () => {
+      menu.hidePopover();
+      if (action === "archive") void changeSide(session, action).catch(error => showToast(error.message));
+      else editSide(session, action);
+    };
+  }
+  const rect = anchor.getBoundingClientRect();
+  menu.showPopover();
+  menu.style.left = Math.max(8, rect.right - menu.offsetWidth) + "px";
+  menu.style.top = (rect.bottom + menu.offsetHeight < innerHeight - 8 ? rect.bottom : rect.top - menu.offsetHeight) + "px";
+  menu.querySelector("button:not([hidden]):enabled")?.focus();
+}
+
 function renderSideThreads() {
   if (sideClient) return;
-  const children = sideThreads();
+  const all = sideThreads();
+  const children = all.filter(s => !s.archived);
+  const archived = all.filter(s => s.archived);
   const id = selectedSessionID();
-  if (id) children.push(...chatView.sideDrafts(id));
+  if (id) children.push(...chatView.sideDrafts(id).map(s => ({ ...s, parent_session_id: id })));
   const links = new Map();
   const ranges = [];
-  const buttons = children.map(s => {
+  function makeRow(s) {
     const anchor = s.fork_anchor;
     const range = sourceRange(anchor);
+    const row = document.createElement("div");
+    row.className = "side-row";
     const button = document.createElement("button");
     button.type = "button";
+    button.className = "side-thread";
     if (s.session_id) button.dataset.sessionId = s.session_id;
     const active = s.session_id ? s.session_id === dockSession :
       !dockSession && dockAnchor && sideDraftKey(id, anchor) === sideDraftKey(id, dockAnchor);
@@ -492,31 +635,54 @@ function renderSideThreads() {
     const title = document.createElement("strong");
     title.textContent = sessionDisplayName(s);
     button.append(title);
-    button.onclick = () => openSide(anchor, s.session_id);
+    const status = sideStatus(s);
+    if (status) button.append(sideMarker(status));
+    button.onclick = () => {
+      if (!s.archived) return openSide(anchor, s.session_id);
+      closeOverlays();
+      jumpToSource(anchor);
+    };
+    if (s.archived) button.title = "定位原文";
     if (range) {
-      ranges.push(range);
       const quote = document.createElement("span");
       quote.textContent = range.toString();
       button.append(quote);
+    }
+    if (range && !s.archived) {
+      ranges.push(range);
       const link = document.createElement("button");
       link.type = "button";
       link.className = "thread-link";
       link.textContent = "↳ " + title.textContent;
-      link.title = quote.textContent;
+      link.title = range.toString();
+      if (status) link.append(sideMarker(status));
       link.onclick = button.onclick;
       if (!links.has(anchor.message_index)) links.set(anchor.message_index, []);
       links.get(anchor.message_index).push(link);
     }
-    return button;
-  });
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "side-more";
+    more.textContent = "⋯";
+    more.title = "管理侧聊";
+    more.setAttribute("aria-label", "管理「" + title.textContent + "」");
+    more.onclick = () => sideMenu(s, more);
+    row.append(button, more);
+    return row;
+  }
+  document.querySelector("#side-current").replaceChildren(...children.map(makeRow));
+  const archive = document.querySelector("#side-archive");
+  archive.hidden = !archived.length;
+  archive.querySelector("summary").textContent = "已归档 · " + archived.length;
+  document.querySelector("#side-archived").replaceChildren(...archived.map(makeRow));
   for (const group of elements.conversation.querySelectorAll(".message-followups")) {
     group.replaceChildren(...(links.get(Number(group.parentElement.dataset.messageIndex)) || []));
   }
   if (CSS.highlights) CSS.highlights.set("side-links", new Highlight(...ranges));
   const picker = document.querySelector("#side-threads");
-  picker.replaceChildren(...buttons);
-  picker.hidden = !buttons.length;
-  document.querySelector("#side-empty").hidden = Boolean(dockParent || buttons.length);
+  picker.hidden = !children.length && !archived.length;
+  picker.classList.toggle("expanded", !dockParent);
+  document.querySelector("#side-empty").hidden = Boolean(dockParent || !picker.hidden);
   elements.dockChat.textContent = children.length ? "侧聊 · " + children.length : "侧聊";
 }
 
@@ -1146,10 +1312,7 @@ function updateControls() {
   const sessionID = selectedSessionID();
   if (dockParent && sessionID !== dockParent) {
     setDockView(false);
-    document.querySelector("#side-frame").replaceChildren();
-    dockParent = null;
-    dockAnchor = null;
-    dockSession = null;
+    closeSideFrame();
     renderSideThreads();
   }
   elements.dockChat.disabled = elements.sideToggle.disabled =
@@ -2136,9 +2299,16 @@ async function clearPermissionGrants() {
   }
 }
 
+let sessionListRevision = 0;
 async function refreshSessions() {
+  const revision = ++sessionListRevision;
+  const opened = dockSession;
   const result = await rpc("session.list");
+  if (revision !== sessionListRevision) return;
   state.sessions = result.sessions || [];
+  if (opened && opened === dockSession && (!sessionSummary(opened) || sessionSummary(opened).archived)) {
+    closeSideFrame();
+  }
   renderSideThreads();
   renderSessionList();
 }
@@ -2811,7 +2981,10 @@ async function handleEvent(event) {
     if (sideClient) return;
     if (!sessionSummary(sessionID) && event.type === "turn.started") await refreshSessions();
     if (sessionSummary(sessionID)?.parent_session_id) {
-      if (event.type === "session.renamed") await refreshSessions();
+      if (event.type.startsWith("turn.") || event.type.startsWith("approval.") ||
+          event.type === "session.renamed" || event.type === "context.manual_compaction_status") {
+        await refreshSessions();
+      }
       return;
     }
   }
@@ -3234,6 +3407,9 @@ function bindUI() {
   elements.sideToggle.addEventListener("click", () => setDockView(elements.sidePanel.hidden ||
     (elements.inspectorToggle.getClientRects().length && !elements.body.classList.contains("inspector-open"))));
   if (!sideClient) bindSelection();
+  sideChanges?.addEventListener("message", event => {
+    if (event.data === selectedSessionID()) void refreshSessions().catch(error => showToast(error.message));
+  });
   window.addEventListener("message", event => {
     const frame = document.querySelector("#side-frame iframe");
     if (!frame || event.origin !== location.origin || event.source !== frame.contentWindow ||
@@ -3253,6 +3429,9 @@ function bindUI() {
   elements.inspectorToggle.addEventListener("click", () => { setDockView(false); openOverlay("inspector-open"); });
   elements.inspectorClose.addEventListener("click", closeOverlays);
   elements.backdrop.addEventListener("click", closeOverlays);
+  window.matchMedia("(max-width: 1040px)").addEventListener("change", event => {
+    if (!event.matches) closeOverlays();
+  });
   window.addEventListener("beforeunload", () => {
     state.stopped = true;
   });
@@ -3301,7 +3480,7 @@ async function initialize() {
       const existing = sideParams.get("session");
       if (existing) {
         const entry = sessionSummary(existing);
-        if (!sideParent || entry?.parent_session_id !== sideParent) throw new Error("未找到对应侧聊");
+        if (!sideParent || entry?.parent_session_id !== sideParent || entry.archived) throw new Error("未找到可用侧聊");
         sourceAnchor = entry.fork_anchor;
         await selectSession(existing);
       } else {

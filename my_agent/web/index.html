@@ -185,7 +185,13 @@
           <button class="icon-button inspector-close" id="inspector-close" type="button" title="关闭" aria-label="关闭">×</button>
         </div>
         <div id="side-panel" hidden>
-          <nav id="side-threads" aria-label="侧边对话"></nav>
+          <nav id="side-threads" aria-label="侧边对话">
+            <div id="side-current"></div>
+            <details id="side-archive" hidden>
+              <summary></summary>
+              <div id="side-archived"></div>
+            </details>
+          </nav>
           <p id="side-empty" hidden>暂无侧边对话</p>
           <div id="side-frame"></div>
         </div>
@@ -287,6 +293,23 @@
         <span>重命名</span>
       </button>
     </div>
+    <div class="session-context-menu" id="side-actions" popover aria-label="侧聊操作">
+      <button type="button" data-action="rename">重命名</button>
+      <button type="button" data-action="archive">归档</button>
+      <button type="button" data-action="delete">删除</button>
+    </div>
+    <dialog id="side-dialog" aria-labelledby="side-dialog-title">
+      <form>
+        <strong id="side-dialog-title"></strong>
+        <input id="side-name" aria-label="侧聊名称" maxlength="80" autocomplete="off">
+        <p id="side-warning"></p>
+        <p id="side-error" role="alert" hidden></p>
+        <footer>
+          <button type="button" class="button secondary">取消</button>
+          <button type="submit" class="button primary">保存</button>
+        </footer>
+      </form>
+    </dialog>
     <div class="backdrop" id="backdrop" hidden></div>
     <button id="ask-selection" type="button" hidden>在侧边聊天中提问</button>
     <div class="toast" id="toast" role="status" hidden></div>

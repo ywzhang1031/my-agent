@@ -59,6 +59,8 @@ async function send(frame, label) {
 }
 
 async function mainChat(id) {
+  // Do not start a second asynchronous session.read on the already selected chat.
+  if (await page.evaluate(() => selectedSessionID()) === id) return;
   await page.locator('.session-row[data-session-id="' + id + '"] .session-item').click();
   await page.waitForFunction(id => selectedSessionID() === id, id);
 }
@@ -151,6 +153,14 @@ async function draft(frame, name, offset, top = 0) {
       await frame.getByText(quote, { exact: true }).waitFor();
       assert.deepEqual(await snapshot(frame), expected);
     }
+    const local = page.locator('#side-current .side-row').filter({ hasText: '未发送草稿' });
+    await local.filter({ hasText: 'bravo' }).locator('.side-more').click();
+    await page.click('#side-actions [data-action="delete"]');
+    await page.locator('#side-dialog').getByText('确认删除').click();
+    await page.locator('#side-frame iframe').waitFor({state:'detached'});
+    assert.equal(await local.count(), 1);
+    assert(!await page.evaluate(() => JSON.stringify(localStorage).includes('DRAFT_ONLY_quoteBravo')));
+    assert.deepEqual(await snapshot(await sideChat(null)), unsent);
     assert.equal(await page.evaluate(async () => (await rpc('session.list')).sessions.length), 4);
     assert.equal(turns, 4);
     // A rejected turn must preserve the original untrimmed text and caret.

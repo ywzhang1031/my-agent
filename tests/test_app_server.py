@@ -4,6 +4,7 @@ import queue
 import stat
 import tempfile
 import unittest
+from io import BytesIO
 from pathlib import Path
 
 from my_agent.agent_loop import TurnResult
@@ -29,6 +30,7 @@ from my_agent.sandbox import DANGER_FULL_ACCESS, WORKSPACE_WRITE, SandboxPolicy
 from my_agent.service import AgentService
 from my_agent.server_instance import ServerInstanceConflictError, ServerInstanceLease
 from my_agent.session import PendingTurn, SessionState, SessionStore
+from my_agent.tool_output import ToolOutputStore
 
 
 class _Profile:
@@ -292,6 +294,84 @@ class AppServerTests(unittest.TestCase):
                     {"message_index": 1, "start": 7, "length": 400}):
             self.assertFalse(self.rpc("session.create", parent_session_id=parent.session_id,
                                       through=3, anchor=bad).ok)
+
+    def side_target(self):
+        parent = self.store.create(self.workspace)
+        parent.messages = [UserMessage("source")]
+        self.store.save(parent)
+        sid = self.create_session(parent_session_id=parent.session_id, through=1,
+                                  anchor={"message_index": 0, "start": 0, "length": 3})
+        return {"session_id": sid, "parent_session_id": parent.session_id}
+
+    def test_side_archive_round_trip_and_guarded_delete(self):
+        target = self.side_target()
+        sid = target["session_id"]
+        self.assertTrue(self.rpc("session.rename", session_id=sid, title="Review").ok)
+        original = self.store.load(sid)
+        request = RequestEnvelope(method="session.side.archive", params={**target, "archived": True})
+        result = self.app.handle(request)
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(self.app.handle(request), result)
+        self.assertFalse(self.service.has_session(sid))
+        self.assertFalse(self.rpc("session.resume", session_id=sid).ok)
+        self.assertTrue(SessionStore(self.store.root).load(sid).archived)
+        self.assertTrue(self.rpc("session.side.archive", **target, archived=False).ok)
+        self.assertTrue(self.rpc("session.resume", session_id=sid).ok)
+        restored = self.store.load(sid)
+        self.assertEqual((restored.title, restored.messages, restored.fork_anchor),
+                         ("Review", original.messages, original.fork_anchor))
+
+        AttemptStore(self.store.database).finish(sid, "t", {
+            "attempt_id": "a", "call_id": "c", "name": "read_file", "result": {},
+        })
+        ToolOutputStore(self.store.root, sid).save(BytesIO(b"data"), BytesIO(), turn_id="t", call_id="c")
+        original.trace_path.touch()
+        original.trajectory_path.touch()
+        unrelated = original.session_dir / "keep.txt"
+        unrelated.touch()
+        with self.store.database.transaction() as db:
+            db.execute("CREATE TRIGGER fail_cleanup BEFORE DELETE ON tool_outputs "
+                       "BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
+        self.assertFalse(self.rpc("session.side.delete", **target, confirm=True).ok)
+        self.assertEqual(self.store.load(sid).title, "Review")
+        self.assertTrue(original.trace_path.exists())
+        with self.store.database.transaction() as db:
+            db.execute("DROP TRIGGER fail_cleanup")
+
+        request = RequestEnvelope(method="session.side.delete", params={**target, "confirm": True})
+        result = self.app.handle(request)
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(self.app.handle(request), result)
+        self.assertEqual(self.rpc("session.read", session_id=sid).error.code, "not_found")
+        with self.store.database.transaction() as db:
+            for table in ("sessions", "events", "event_cursors", "tool_attempts", "tool_outputs"):
+                self.assertIsNone(db.execute(f"SELECT 1 FROM {table} WHERE session_id=?", (sid,)).fetchone())
+        self.assertFalse(original.trace_path.exists() or original.trajectory_path.exists())
+        self.assertTrue(unrelated.exists())
+        self.assertEqual(self.store.load(target["parent_session_id"]).messages, [UserMessage("source")])
+
+    def test_side_management_rejects_wrong_target_and_incomplete_turn(self):
+        target = self.side_target()
+        sid = target["session_id"]
+        self.assertFalse(self.rpc("session.side.delete", **target, confirm=1).ok)
+        self.assertFalse(self.rpc("session.side.archive", **target, archived="false").ok)
+        self.assertFalse(self.rpc("session.side.delete", session_id=sid, parent_session_id="other", confirm=True).ok)
+        self.assertFalse(self.rpc("session.side.delete", session_id=target["parent_session_id"],
+                                  parent_session_id=sid, confirm=True).ok)
+        other = self.store.create(self.workspace.parent)
+        self.assertEqual(self.rpc("session.side.archive", session_id=other.session_id,
+                                  parent_session_id=sid, archived=True).error.code, "workspace_mismatch")
+        self.assertTrue(self.service.has_session(sid))
+        self.assertTrue(self.rpc("turn.start", session_id=sid, user_input="start").ok)
+        self.assertEqual(self.rpc("session.side.delete", **target, confirm=True).error.code, "conflict")
+        self.assertFalse(self.runtimes[sid].closed)
+        self.rpc("session.close", session_id=sid)
+        paused = self.store.load(sid)
+        paused.pending_turn = PendingTurn("t", "pending", 1)
+        self.store.save(paused)
+        self.assertEqual(self.rpc("session.side.archive", **target, archived=True).error.code, "conflict")
+        self.assertEqual(self.rpc("session.side.delete", **target, confirm=True).error.code, "conflict")
+        self.assertFalse(self.store.load(sid).archived)
 
     def test_app_server_exposes_a_process_instance_id(self) -> None:
         self.assertTrue(self.app.instance_id)

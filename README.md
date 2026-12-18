@@ -161,6 +161,8 @@ DEEPSEEK_API_KEY=... .venv/bin/python cli.py ui --workspace . --open-browser
 - 在输入框键入 `/` 打开本地命令列表，输入 `/co` 可筛选。用上下键选中、Tab 补全、Enter 确认，也可直接点选。选中 `/compact` 只填入命令，可继续写重点；再次按 Enter 或点发送才请求压缩。
 - **原文追问**：在主聊中选中一条已完成消息的部分文字，点击浮层「在侧边聊天中提问」。同一选区复用未发送的本地草稿，首次发送才创建会话。之后可以从该选区再开一条独立侧聊。右侧「侧聊」列出本会话的追问和未发送草稿，点击可重新打开并短暂高亮原文；窄屏可点「回到原文」收起面板并定位。
 - 新侧聊继承选区之前的对话，最后一条消息只保留到选区末尾，另附选中片段作为引文。包含后文的历史摘要不会带入。旧侧聊保留创建时的历史。侧聊默认沿用主聊模型，可独立改选。双方后续消息不回流，仍共用工作区文件和项目记忆；不会复制主聊的工具输出附件或授权。
+- **管理侧聊**：原文旁和侧栏同步显示运行中、待审批、待处理、待确认计划或已完成等状态。侧聊行末「⋯」可重命名、归档或删除。归档会关闭该侧聊并收起原文链接；展开「已归档」，点标题可定位原文，点「⋯ → 恢复」后可继续原对话。历史消息、选区和本地草稿保留，运行时授权不保留。
+- 删除需二次确认，只清理目标侧聊的记录、工具输出、轨迹及本浏览器草稿，不删除主聊或其他追问，也不回滚工作区文件。未发送过的草稿只在浏览器本地删除。运行中、压缩中或有未完成回合时，须先处理该任务再归档或删除。
 - `/model`、`/mode`、`/permissions`、`/sandbox` 在输入框上方展开选项；当前值带勾。上下键浏览，Enter 或 Tab 确认，Esc 返回命令列表。草稿里的选择不会创建会话；已有会话沿用顶部控件的切换逻辑。
 - `/status` 查看本会话的模型、模式、权限和沙箱；`/context`、`/goal`、`/rules`、`/verify`、`/skills` 定位到对应面板。`/rename` 编辑名称，`/new` 打开草稿。这些命令不作为消息发送。
 - 在 Web 的 `/context` 面板展开「历史压缩摘要」，可以看到当前已保存的摘要原文和它覆盖的历史消息数。展开才调用只读 RPC `context.summary`；查看、收起或刷新都不会生成新摘要。当前 turn 的工具输出检查点不是历史摘要，不在这里展示。
@@ -224,6 +226,7 @@ DEEPSEEK_API_KEY=... .venv/bin/python cli.py serve --workspace .
 control plane 提供：
 
 - `session.create/list/read/resume/close/rename`
+- `session.side.inspect`、`session.side.archive`、`session.side.delete`。归档和删除都校验 `session_id` 与 `parent_session_id`；归档传 `archived: true`，恢复传 `archived: false`，删除须传 `confirm: true`。删除先提交 SQLite 事务，再清理该侧聊的 `trace.jsonl` 和 `trajectory.json`；若 `traces_removed: false`，记录已删除，但仍有本地文件需手动检查。
 - `model.list`、`mode.list`、`permission.list`、`permission.grants.list`、`sandbox.list`、`context.inspect`、
   `goal.read`
 - `turn.start/retry/interrupt/abort`

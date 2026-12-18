@@ -157,6 +157,8 @@ class AgentService:
         self._lock = threading.Lock()
 
     def register(self, runtime: AgentRuntime) -> None:
+        if runtime.session.archived:
+            raise RuntimeError("restore the archived side chat before resuming it")
         runtime.checkpointing = True
         session_id = runtime.session.session_id
         with self._lock:
@@ -186,12 +188,27 @@ class AgentService:
         with self._lock:
             return tuple(self._sessions)
 
-    def unregister(self, session_id: str, timeout: float = 5.0) -> None:
+    def session_activity(self, session_id: str) -> str:
+        with self._lock:
+            handle = self._sessions.get(session_id)
+            if handle is None:
+                return "inactive"
+            if handle.persistence_error:
+                return "storage_error"
+            if handle.manual_compaction:
+                return "compacting"
+            return handle.runtime.state.value
+
+    def unregister(self, session_id: str, timeout: float = 5.0, *, only_if_idle: bool = False) -> None:
         with self._lock:
             handle = self._sessions.get(session_id)
             if handle is None:
                 raise ValueError(f"session is not registered: {session_id}")
             with handle.operation_lock:
+                # Check under the same lock as turn.start, before detaching the runtime.
+                if only_if_idle and (handle.forwarding or handle.manual_compaction or
+                                     handle.runtime.session.pending_turn or handle.persistence_error):
+                    raise RuntimeError("请先结束侧聊中的任务或处理未完成的回合")
                 handle.closed = True
                 if handle.manual_compaction:
                     handle.manual_compaction.cancel.set()
