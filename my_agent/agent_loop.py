@@ -80,11 +80,10 @@ class AgentLoop:
             raise ValueError("max_steps must be at least 1")
         self.workspace = workspace
         self.model = model
-        self.tools = tools
+        self.switch_mode(mode, tools)
         self.permissions = permissions
         self.trace = trace
         self.max_steps = max_steps
-        self.mode = mode
         self.skill_settings = skill_settings or SkillSettings()
         self.sandbox_policy = sandbox_policy or SandboxPolicy(
             mode=DEFAULT_SANDBOX_MODE,
@@ -248,6 +247,9 @@ class AgentLoop:
         )
 
     def switch_mode(self, mode: CollaborationMode, tools: ToolRegistry) -> None:
+        unexpected = set(tools.names()).difference(mode.tool_names)
+        if unexpected:
+            raise ValueError(f"tools not allowed in {mode.mode_id} mode: {', '.join(sorted(unexpected))}")
         self.mode = mode
         self.tools = tools
 

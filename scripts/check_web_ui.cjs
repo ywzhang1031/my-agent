@@ -24,8 +24,10 @@ async function checkApprovals(context, url, errors) {
   const request = async (tab, name) => {
     if (tab === page || tab === peer) {
       await tab.click('#new-session');
-      await tab.click('.mode-button[data-mode-id="build"]');
+    } else {
+      await tab.waitForSelector('.mode-button[data-mode-id="ask"][aria-pressed="true"]');
     }
+    await tab.click('.mode-button[data-mode-id="build"]');
     await tab.fill('#prompt-input', name);
     await tab.click('#send-prompt');
     await tab.waitForSelector('#approval-panel');
@@ -100,6 +102,7 @@ async function checkApprovals(context, url, errors) {
   await page.click('#side-threads [data-session-id="' + side.sessionID + '"]');
   const restored = await frame();
   await restored.waitForSelector('#approval-panel');
+  assert(await restored.isVisible('.mode-button[data-mode-id="build"][aria-pressed="true"]'));
   assert.deepEqual(await panel(restored), side);
   assert.equal(await panel(page), null);
   await restored.click('[data-approval="deny"]');
@@ -167,6 +170,7 @@ async function checkSideManagement(page, parentID, sideID, out) {
   assert.equal(await page.locator('.thread-link').count(), 2);
   await page.locator('.thread-link').filter({ hasText: '有没有其他选择' }).click();
   await side.locator('#conversation').getByText('有没有其他选择？', {exact:true}).waitFor();
+  assert(await side.locator('.mode-button[data-mode-id="plan"][aria-pressed="true"]').isVisible());
 }
 
 (async () => {
@@ -397,6 +401,10 @@ async function checkSideManagement(page, parentID, sideID, out) {
     await page.locator('#loaded-skills summary').click();
     await page.locator('#loaded-skills').scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(out, 'desktop.png') });
+    for (const width of [1440, 1366, 1280, 1152, 1041, 1024, 900, 768]) {
+      await page.setViewportSize({ width, height: 900 });
+      assert(await page.locator('.topbar').evaluate(bar => bar.scrollWidth <= bar.clientWidth), 'topbar at ' + width);
+    }
     await page.setViewportSize({ width: 390, height: 844 });
     await page.locator('#inspector-toggle').click();
     await page.locator('#loaded-skills').scrollIntoViewIfNeeded();
@@ -623,6 +631,17 @@ async function checkSideManagement(page, parentID, sideID, out) {
     const side = page.frameLocator('iframe[title="独立侧聊"]');
     await side.getByRole('button', {name:'回到原文'}).waitFor();
     assert.equal(await side.locator('.fork-origin blockquote').innerText(), 'beta');
+    const sideMode = id => side.locator('.mode-button[data-mode-id="' + id + '"]');
+    assert.equal(await page.evaluate(() => state.selectedSession.mode_id), 'plan');
+    assert.deepEqual(await side.locator('.mode-button:visible').evaluateAll(nodes => nodes.map(n => n.dataset.modeId)),
+      ['ask', 'plan', 'build']);
+    assert.equal(await sideMode('ask').getAttribute('aria-pressed'), 'true');
+    await sideMode('plan').click();
+    assert.equal(await sideMode('plan').getAttribute('aria-pressed'), 'true');
+    await side.locator('#prompt-input').fill('/mode');
+    await side.locator('#prompt-input').press('Enter');
+    await side.locator('#command-choices [data-value="ask"]').click();
+    assert.equal(await sideMode('ask').getAttribute('aria-pressed'), 'true');
     assert(!requests.slice(beforeSide).some(r => r.method === 'session.create'));
     await side.locator('#model-menu-trigger').click();
     await side.locator('#model-menu [data-value="scripted/side-model"]').click();
@@ -632,6 +651,11 @@ async function checkSideManagement(page, parentID, sideID, out) {
     await side.locator('#prompt-input').fill('side-only probe');
     await side.locator('#send-prompt').click();
     await side.locator('#stop-turn').waitFor();
+    const fork = requests.slice(beforeSide).find(r => r.method === 'session.create').params;
+    assert.equal(fork.mode_id, 'ask');
+    assert.equal(fork.model_ref, 'scripted/side-model');
+    assert.equal(requests.find(r => r.params?.user_input === 'side-only probe').params.expected_mode_id, 'ask');
+    assert(await sideMode('build').isDisabled());
     await page.locator('#dock-context').click();
     assert(!(await page.locator('#side-panel').isVisible()));
     await prompt.fill('parent while side running');
@@ -645,6 +669,7 @@ async function checkSideManagement(page, parentID, sideID, out) {
     assert.match(await side.locator('#conversation').innerText(), /fork verified/);
     assert.equal(await page.locator('#model-menu-value').innerText(), 'scripted-model');
     const parentRead = await page.evaluate(id => rpc('session.read', {session_id:id}), parentID);
+    assert.equal(parentRead.session.mode_id, 'plan');
     assert(!JSON.stringify(parentRead.messages).includes('side-only probe'));
     const sideID = await page.evaluate(async id =>
       (await rpc('session.list')).sessions.find(s => s.parent_session_id === id).session_id, parentID);
@@ -657,6 +682,29 @@ async function checkSideManagement(page, parentID, sideID, out) {
     await origin.getByRole('button', {name:/↳ side-only probe/}).click();
     await side.getByText('fork verified', {exact:true}).waitFor();
     assert.equal(await side.locator('#model-menu-value').innerText(), 'side-model');
+    assert.equal(await sideMode('ask').getAttribute('aria-pressed'), 'true');
+    // Another client switches the same session to Build between submit and dispatch.
+    const stale = 'keep this read-only question';
+    const switchBeforeDispatch = async route => {
+      const request = route.request().postDataJSON();
+      if (request.method !== 'turn.start' || request.params.user_input !== stale) return route.fallback();
+      await page.evaluate(id => rpc('mode.switch', {session_id: id, mode_id: 'build'}), sideID);
+      await route.continue();
+    };
+    await page.route('**/api/rpc', switchBeforeDispatch);
+    await side.locator('#prompt-input').fill(stale);
+    await side.locator('#send-prompt').click();
+    await side.locator('#toast').filter({hasText: '会话模式已变化'}).waitFor();
+    await page.unroute('**/api/rpc', switchBeforeDispatch);
+    assert.equal(await side.locator('#prompt-input').inputValue(), stale);
+    const rejected = await page.evaluate(id => rpc('session.read', {session_id:id}), sideID);
+    assert.equal(rejected.session.mode_id, 'build');
+    assert(!JSON.stringify(rejected.messages).includes(stale));
+    await side.locator('[data-mode-id="build"][aria-pressed="true"]').waitFor();
+    await sideMode('ask').click();
+    await side.locator('[data-mode-id="ask"][aria-pressed="true"]').waitFor();
+    await side.locator('#prompt-input').fill('');
+    assert.equal(await page.evaluate(() => state.selectedSession.mode_id), 'plan');
     // The same text supports a second, independent conversation.
     await origin.locator('.message-body').evaluate(el => {
       getSelection().setBaseAndExtent(el.firstChild, 18, el.firstChild, 22);
@@ -664,6 +712,7 @@ async function checkSideManagement(page, parentID, sideID, out) {
     await ask.click();
     await side.getByText('beta', {exact:true}).waitFor();
     await page.waitForFunction(() => document.querySelector('#side-frame iframe').contentWindow.location.search.indexOf('session=') < 0);
+    await sideMode('plan').click();
     await side.locator('#prompt-input').fill('有没有其他选择？');
     await side.locator('#send-prompt').click();
     await side.getByText('Offline fixture response', {exact:true}).waitFor();
@@ -675,6 +724,7 @@ async function checkSideManagement(page, parentID, sideID, out) {
     });
     await ask.click();
     await side.getByText('beta 的 成本', {exact:true}).waitFor();
+    assert.equal(await sideMode('ask').getAttribute('aria-pressed'), 'true');
     await side.locator('#prompt-input').fill('成本是怎么算的？');
     await side.locator('#send-prompt').click();
     await side.getByText('只继承到选区末尾。', {exact:true}).waitFor();
@@ -704,6 +754,8 @@ async function checkSideManagement(page, parentID, sideID, out) {
     await page.locator('#side-toggle').click();
     await side.getByText('fork verified', {exact:true}).waitFor();
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert(await sideMode('ask').isVisible());
+    assert(await side.locator('body').evaluate(el => el.scrollWidth <= el.clientWidth));
     await page.screenshot({ path: path.join(out, 'mobile-side-follow-up.png') });
     await side.getByRole('button', { name: '回到原文' }).click();
     await page.waitForFunction(() => !document.body.classList.contains('inspector-open') &&
@@ -711,7 +763,7 @@ async function checkSideManagement(page, parentID, sideID, out) {
     await checkSideManagement(page, parentID, sideID, out);
     await checkApprovals(context, url, errors);
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, realModelCalls: 0, checks: ['draft', 'double-send', 'title', 'reload', 'same-id-retry', 'verification', 'project-rules', 'project-memory', 'skill-catalog', 'manual-skill', 'model-skill', 'skill-expiry', 'mobile', 'focused-compact', 'legacy-compact-guard', 'slash-status', 'slash-settings', 'persisted-compact-summary', 'cross-tab-compaction', 'scoped-compaction-cancel', 'linked-side-chat', 'side-management', 'approval-recovery'], screenshots: out }));
+    console.log(JSON.stringify({ passed: true, realModelCalls: 0, checks: ['draft', 'double-send', 'title', 'reload', 'same-id-retry', 'verification', 'project-rules', 'project-memory', 'skill-catalog', 'manual-skill', 'model-skill', 'skill-expiry', 'mobile', 'focused-compact', 'legacy-compact-guard', 'slash-status', 'slash-settings', 'persisted-compact-summary', 'cross-tab-compaction', 'scoped-compaction-cancel', 'linked-side-chat', 'side-modes', 'side-management', 'approval-recovery'], screenshots: out }));
   } catch (error) {
     if (page) console.error(await page.evaluate(() => ({ session: state.selectedSession, toast: elements.toast.textContent, activities: state.activities })));
     const side = page?.frames().find(frame => new URL(frame.url()).pathname === '/side');

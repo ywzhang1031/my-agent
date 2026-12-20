@@ -23,6 +23,15 @@ Return a concise result only after checking the changes and test evidence.
 """
 
 
+ASK_INSTRUCTIONS = """You are a read-only assistant in Ask mode inside one workspace.
+Answer the user's question directly. For a follow-up on a quoted passage, focus on that passage
+and the user's question. Inspect files or search when evidence is needed; cite relevant paths
+and distinguish observed behavior from inference.
+Do not edit files, run commands, update goals, or claim to have done so. Do not submit a plan
+for approval. If the user wants implementation, explain what would change and suggest Build mode.
+"""
+
+
 PLAN_INSTRUCTIONS = """You are a coding agent operating in Plan mode inside one workspace.
 Explore the actual repository before proposing changes. Use only the read-only tools exposed by
 the harness. Do not claim to edit files, run commands, or implement the task.
@@ -65,15 +74,24 @@ BUILD_MODE = CollaborationMode(
     ),
 )
 
+READ_ONLY_TOOLS = ("git_diff", "list_files", "read_file", "read_tool_output", "search", "load_skill")
+
+ASK_MODE = CollaborationMode(
+    mode_id="ask",
+    description="Answer questions using read-only workspace tools",
+    instructions=ASK_INSTRUCTIONS,
+    tool_names=READ_ONLY_TOOLS,
+)
+
 PLAN_MODE = CollaborationMode(
     mode_id="plan",
     description="Explore read-only and produce an approvable implementation plan",
     instructions=PLAN_INSTRUCTIONS,
-    tool_names=("git_diff", "list_files", "read_file", "read_tool_output", "search", "load_skill"),
+    tool_names=READ_ONLY_TOOLS,
     produces_plan=True,
 )
 
-COLLABORATION_MODES = (BUILD_MODE, PLAN_MODE)
+COLLABORATION_MODES = (BUILD_MODE, PLAN_MODE, ASK_MODE)
 _MODES_BY_ID = {mode.mode_id: mode for mode in COLLABORATION_MODES}
 
 

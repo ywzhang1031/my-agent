@@ -41,7 +41,7 @@ SEED, STEPS, CALLS, OUTPUT = 42, 4, 128, 1536
 YUAN = 50_000_000
 MODE = CollaborationMode("skill-eval", "Read-only evaluation",
     "You are a read-only assistant. Inspect the supplied evidence with read_file. "
-    "Answer the user's question using only that evidence and the tools actually provided.", ())
+    "Answer the user's question using only that evidence and the tools actually provided.", ("read_file", "load_skill"))
 
 
 def window(day, now):

@@ -45,7 +45,7 @@ PRICING = {"checked_on": "2026-11-13", "currency": "CNY", "per_tokens": 1_000_00
            "period": "off_peak", "url": "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/"}
 PROBE_MODE = CollaborationMode("rpc-routing-probe", "Skill routing probe",
     "Assess the user's request with the available tools, then briefly describe the approach. "
-    "Do not modify files or claim that a repair or test has been executed.", ())
+    "Do not modify files or claim that a repair or test has been executed.", ("load_skill",))
 TASK_MODE = CollaborationMode("rpc-repair-eval", "Isolated RPC repair",
     "Implement the user's task in this workspace. Inspect the code before editing. "
     "Use only the tools provided. Test with the installed Python and project dependencies; "

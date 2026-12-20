@@ -155,12 +155,13 @@ DEEPSEEK_API_KEY=... .venv/bin/python cli.py ui --workspace . --open-browser
 - `apply_patch` / `exec_command` 的 once/session/deny 审批
 - Plan mode 计划正文、执行或修改操作
 - 当前 Goal 的目标、步骤和状态，以及 idle 时的显式清除操作
-- provider/model 与 Build/Plan mode 切换；模型、权限和 sandbox 使用紧凑、可键盘导航的弹出菜单
+- provider/model 与 Build、Plan、Ask 模式切换；模型、权限和 sandbox 使用紧凑、可键盘导航的弹出菜单
 - `supervised` / `accept_edits` / `trusted` 权限策略切换
 - 分类 context 使用量、pending turn 的 retry/abort 和运行中 turn 的 interrupt
 - 在输入框键入 `/` 打开本地命令列表，输入 `/co` 可筛选。用上下键选中、Tab 补全、Enter 确认，也可直接点选。选中 `/compact` 只填入命令，可继续写重点；再次按 Enter 或点发送才请求压缩。
 - **原文追问**：在主聊中选中一条已完成消息的部分文字，点击浮层「在侧边聊天中提问」。同一选区复用未发送的本地草稿，首次发送才创建会话。之后可以从该选区再开一条独立侧聊。右侧「侧聊」列出本会话的追问和未发送草稿，点击可重新打开并短暂高亮原文；窄屏可点「回到原文」收起面板并定位。
 - 新侧聊继承选区之前的对话，最后一条消息只保留到选区末尾，另附选中片段作为引文。包含后文的历史摘要不会带入。旧侧聊保留创建时的历史。侧聊默认沿用主聊模型，可独立改选。双方后续消息不回流，仍共用工作区文件和项目记忆；不会复制主聊的工具输出附件或授权。
+- **侧聊模式**：新侧聊默认 Ask，只读追问。用侧聊输入框上的按钮或 `/mode` 切到 Plan 讨论方案，或切到 Build 实施。已创建的侧聊保留自己的模式，切换不影响主聊。新侧聊默认使用 `supervised` 和 `workspace-write`，不继承主聊的高权限设置。Build 写入的文件对主聊同样可见。
 - **管理侧聊**：原文旁和侧栏同步显示运行中、待审批、待处理、待确认计划或已完成等状态。侧聊行末「⋯」可重命名、归档或删除。归档会关闭该侧聊并收起原文链接；展开「已归档」，点标题可定位原文，点「⋯ → 恢复」后可继续原对话。历史消息、选区和本地草稿保留，运行时授权不保留。
 - 删除需二次确认，只清理目标侧聊的记录、工具输出、轨迹及本浏览器草稿，不删除主聊或其他追问，也不回滚工作区文件。未发送过的草稿只在浏览器本地删除。运行中、压缩中或有未完成回合时，须先处理该任务再归档或删除。
 - `/model`、`/mode`、`/permissions`、`/sandbox` 在输入框上方展开选项；当前值带勾。上下键浏览，Enter 或 Tab 确认，Esc 返回命令列表。草稿里的选择不会创建会话；已有会话沿用顶部控件的切换逻辑。
@@ -222,6 +223,9 @@ DEEPSEEK_API_KEY=... .venv/bin/python cli.py serve --workspace .
 `channel=event` 异步发送，仍使用 `protocol_version`、`event_id`、`session_id` 和单 session
 递增 `sequence`。response 与 event 之间不承诺全局先后顺序；客户端按 `request_id` 关联 RPC，
 按 `(session_id, sequence)` 处理事件。
+
+Web 在 `turn.start` 中传入可选参数 `expected_mode_id`。服务端启动前在同一会话锁内核对模式；
+如果另一窗口刚切换了模式，返回 `conflict`，不启动 turn。输入内容保留，确认模式后可重新发送。
 
 control plane 提供：
 
@@ -285,22 +289,27 @@ objective 去除首尾空白后最多 500 字符；step description 最多 240 �
 
 Goal 是 context，不是自动调度指令。turn 可以因讨论或澄清而正常结束，未完成 Goal 保持 active；
 失败、重试、恢复或 `/abort` 不会自动完成或回滚已经更新的 Goal。清除必须显式通过 `/goal` 或
-`goal.clear`，且仅允许在没有 running/pending turn 时执行。Plan mode 可以看到当前 Goal，但不能更新它。
+`goal.clear`，且仅允许在没有 running/pending turn 时执行。Plan 和 Ask 可以看到当前 Goal，但不能更新它。
 
 ## Collaboration Modes
 
-当前 collaboration mode 是两个显式的 harness 策略，不是让模型在一个无限 ReAct loop 中自行决定
-是否写代码：
+三种协作模式共用同一个 agent loop。Harness 按模式提供指令、限制可注册的工具，并决定是否解析计划：
 
-- `build`：默认模式，暴露全部读写和受控命令工具，继续执行 model -> tool -> observation loop。
-- Build 中的 `update_goal` 允许模型提交完整 Goal 快照；成功结果既成为下一次模型请求的 observation，
+- `build`：主聊初始默认模式，提供读写和受控命令工具。实际执行仍受本会话的权限和沙箱约束。
+  `update_goal` 允许模型提交完整 Goal 快照；成功结果既成为下一次模型请求的 observation，
   也立即持久化并发布 `goal.updated` typed event。
-- `plan`：只暴露 `list_files`、`read_file`、`search`、`git_diff`，不向模型提供 `apply_patch` 或
-  `exec_command`、`update_goal`。模型可以多轮探索和澄清，但不能执行实现或修改执行进度。
+- `ask`：新侧聊默认模式。只读查证并直接回答，不生成待审批计划。
+- `plan`：只读探索和澄清，完整方案可以提交给用户审批。批准执行时切换到 Build。
 
-可以启动时指定，也可以在 idle session 中用 `/mode` 的上下方向键选择：
+Ask 和 Plan 只注册 `list_files`、`read_file`、`read_tool_output`、`search`、`git_diff`、`load_skill`。
+即使权限设为 `trusted`，模型也不能调用 `apply_patch`、`exec_command` 或 `update_goal`。
+只读限制的是模型工具，不影响保存会话、草稿或用户主动管理项目记忆。
+
+可以启动时指定，也可以在空闲会话中用 `/mode` 选择。`cli.py ask` 是单次提问入口，
+与只读模式不同，需显式传 `--mode ask` 才指定只读：
 
 ```bash
+.venv/bin/python cli.py chat --workspace . --mode ask
 .venv/bin/python cli.py chat --workspace . --mode plan
 ```
 
@@ -365,7 +374,7 @@ REPL 支持这些本地命令：
 - `/verification`：查看本轮已提交的修改与验证证据，不等于任务验收
 - `/goal`：查看当前结构化 Goal；idle 且没有 pending turn 时可以清除
 - `/model`：打开模型选择器，用上下方向键选择、`Enter` 切换、`Esc` 取消
-- `/mode`：用同样的选择器切换 Build/Plan；running 或 pending turn 存在时拒绝切换
+- `/mode`：用同样的选择器切换 Build、Plan、Ask；running 或 pending turn 存在时拒绝切换
 - `/permissions`：切换 `supervised`、`accept_edits` 或 `trusted` 权限策略
 - `/grants`：查看并撤销当前 runtime 的精确 `allow_session` 授权
 - `/sandbox`：切换命令的 OS 隔离边界；running 或 pending turn 存在时拒绝切换

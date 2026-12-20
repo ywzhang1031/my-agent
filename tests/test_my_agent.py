@@ -41,7 +41,7 @@ from my_agent.control import (
 from my_agent.goals import GoalState, GoalStep, update_goal
 from my_agent.messages import AssistantMessage, ToolCall, ToolResultMessage, UserMessage
 from my_agent.model_invoker import ModelInvoker, RetryPolicy, RetryScheduled
-from my_agent.modes import BUILD_MODE, PLAN_MODE, extract_proposed_plan, get_mode
+from my_agent.modes import ASK_MODE, BUILD_MODE, PLAN_MODE, extract_proposed_plan, get_mode
 from my_agent.permissions import PermissionEffect, PermissionPolicy
 from my_agent.protocol import (
     AgentState,
@@ -790,6 +790,49 @@ class MyAgentTests(unittest.TestCase):
             )
             self.assertEqual(len(trajectory["turns"][0]["continuation_events"]), 2)
             self.assertEqual(trajectory["metrics"]["turn_continuation_requests"], 2)
+
+    def test_ask_is_read_only_even_when_trusted_and_never_proposes_a_plan(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir, "workspace")
+            root.mkdir()
+            (root / "app.py").write_text("original\n")
+            state = SessionStore(Path(tmpdir, "sessions")).create(root)
+            provider = ScriptedProviderAdapter([
+                _model_response(tool_calls=[
+                    ToolCall("read", "read_file", {"path": "app.py"}),
+                    ToolCall("write", "apply_patch", {
+                        "patch": "*** Begin Patch\n*** Add File: unwanted.txt\n+bad\n*** End Patch",
+                    }),
+                    ToolCall("cmd", "exec_command", {"argv": ["python3", "--version"]}),
+                    ToolCall("goal", "update_goal", {}),
+                ], finish_reason="tool_calls"),
+                _model_response(content="<proposed_plan>Example</proposed_plan>"),
+            ])
+            loop = AgentLoop(
+                workspace=Workspace(root),
+                model=_model(provider),
+                tools=build_tool_registry(ASK_MODE),
+                permissions=PermissionPolicy(profile_id="trusted"),
+                trace=TraceRecorder(state.trace_path),
+                mode=ASK_MODE,
+            )
+            with self.assertRaisesRegex(ValueError, "tools not allowed in ask"):
+                loop.switch_mode(ASK_MODE, build_tool_registry(BUILD_MODE))
+
+            result = loop.run_turn(state, "Explain app.py")
+            self.assertEqual(provider.requests[0].system_prompt, ASK_MODE.instructions)
+            self.assertEqual(sorted(t.name for t in provider.requests[0].tools),
+                             ["git_diff", "list_files", "load_skill", "read_file", "read_tool_output", "search"])
+            results = [json.loads(m.content) for m in provider.requests[1].messages
+                       if isinstance(m, ToolResultMessage)]
+            self.assertEqual([r["ok"] for r in results], [True, False, False, False])
+            self.assertIn("original", results[0]["stdout"])
+            self.assertEqual([r["stderr"] for r in results[1:]],
+                             ["unknown tool: apply_patch", "unknown tool: exec_command", "unknown tool: update_goal"])
+            self.assertFalse((root / "unwanted.txt").exists())
+            self.assertIsNone(state.goal)
+            self.assertIsNone(state.proposed_plan)
+            self.assertEqual(result.stopped_by, "final_answer")
 
     def test_plan_mode_proposes_approved_plan_then_build_completes_it(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2275,7 +2318,7 @@ class MyAgentTests(unittest.TestCase):
             self.assertEqual(editor.selections[0][2], "build")
             self.assertEqual(
                 [option.value for option in editor.selections[0][1]],
-                ["build", "plan"],
+                ["build", "plan", "ask"],
             )
             session_id = next(path.name for path in sessions_dir.iterdir() if path.is_dir())
             state = SessionStore(sessions_dir).load(session_id)

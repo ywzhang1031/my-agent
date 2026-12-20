@@ -1106,7 +1106,12 @@ function modelChoices() {
 }
 
 function modeChoices() {
-  return state.modes.map(m => ({ value: m.mode_id, label: m.mode_id, description: m.description }));
+  const choices = state.modes.map(m => ({ value: m.mode_id, label: m.mode_id, description: m.description }));
+  if (sideClient) {
+    const order = ["ask", "plan", "build"];
+    choices.sort((a, b) => order.indexOf(a.value) - order.indexOf(b.value));
+  }
+  return choices;
 }
 
 function permissionChoices() {
@@ -1141,6 +1146,7 @@ function renderModelCatalog() {
 }
 
 function renderModeCatalog() {
+  if (sideClient) elements.composer.prepend(elements.modeSelector);
   const fragment = document.createDocumentFragment();
   for (const mode of modeChoices()) {
     const button = document.createElement("button");
@@ -2354,10 +2360,10 @@ async function selectSession(sessionID) {
     renderMessages(result.messages || []);
     updateControls();
     renderSessionList();
+    closeOverlays();
     await refreshContext();
     await refreshGoal();
     await refreshPermissionGrants();
-    closeOverlays();
   } catch (error) {
     showToast(`无法打开会话：${error.message}`);
   }
@@ -2570,6 +2576,7 @@ async function startTurn(userInput) {
     return;
   }
   const compact = command?.name === "/compact";
+  const expectedMode = state.selectedSession.mode_id;
   const skills = [...state.selectedSkills];
   state.navigationRevision += 1;
   state.sending = true;
@@ -2620,7 +2627,9 @@ async function startTurn(userInput) {
     renderVerification();
     updateControls();
     renderSessionList();
-    await rpc("turn.start", { session_id: sessionID, user_input: text, skills });
+    await rpc("turn.start", {
+      session_id: sessionID, user_input: text, skills, expected_mode_id: expectedMode,
+    });
     chatView.accepted();
     state.selectedSkills.clear();
     if (state.skillCatalog) renderSkills(state.skillCatalog);
@@ -2654,10 +2663,15 @@ async function switchMode(modeID) {
     return;
   }
   if (!sessionID || modeID === state.selectedSession.mode_id) return;
+  state.sending = true;
+  updateControls();
   try {
     await rpc("mode.switch", { session_id: sessionID, mode_id: modeID });
   } catch (error) {
     showToast(`模式切换失败：${error.message}`);
+  } finally {
+    state.sending = false;
+    updateControls();
   }
 }
 
@@ -3488,14 +3502,17 @@ async function initialize() {
         if (source.end_offset !== sourceAnchor.start + sourceAnchor.length) {
           throw new Error("请重启服务以按选区末尾截断上下文");
         }
+        if (source.mode_id !== "ask" || !state.modes.some(m => m.mode_id === "ask")) {
+          throw new Error("请重启 Agent 服务并刷新页面，以启用只读侧聊");
+        }
         forkBoundary = source.through;
         sourceQuote = source.quote;
         createSession();
+        state.selectedSession.mode_id = source.mode_id;
         if (state.models.some(m => m.provider_id === source.provider_id && m.model_id === source.model_id)) {
-          Object.assign(state.selectedSession, { provider_id: source.provider_id, model_id: source.model_id,
-            mode_id: source.mode_id });
-          updateControls();
+          Object.assign(state.selectedSession, { provider_id: source.provider_id, model_id: source.model_id });
         }
+        updateControls();
       }
       elements.promptInput.placeholder = "继续追问";
       elements.promptInput.focus();

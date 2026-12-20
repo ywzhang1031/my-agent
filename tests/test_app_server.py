@@ -124,6 +124,10 @@ class _Runtime:
     def wait(self, timeout=5.0) -> None:
         return None
 
+    def switch_mode(self, mode, tools) -> None:
+        self.loop.mode = mode
+        self.loop.tools = tools
+
     def switch_permission_profile(self, profile_id: str) -> None:
         self.loop.permissions.switch_profile(profile_id)
 
@@ -234,6 +238,37 @@ class AppServerTests(unittest.TestCase):
             workspace=self.workspace,
         )
         replacement.release()
+
+    def test_side_chat_defaults_to_ask_but_resumes_its_own_mode(self):
+        parent = self.store.create(self.workspace)
+        parent.messages = [UserMessage("source")]
+        parent.mode_id = "plan"
+        parent.permission_profile_id = "trusted"
+        parent.sandbox_mode = DANGER_FULL_ACCESS
+        parent.provider_id, parent.model_id = "test", "test-model"
+        self.store.save(parent)
+        anchor = {"message_index": 0, "start": 0, "length": 3}
+        draft = self.rpc("session.side.inspect", session_id=parent.session_id, anchor=anchor).result
+        self.assertEqual(draft["mode_id"], "ask")
+        params = {"parent_session_id": parent.session_id, "through": draft["through"], "anchor": anchor}
+        sid = self.create_session(**params)
+        child = self.store.load(sid)
+        self.assertEqual(child.mode_id, "ask")
+        self.assertEqual(child.permission_profile_id, "supervised")
+        self.assertEqual(child.sandbox_mode, WORKSPACE_WRITE)
+        self.assertEqual(self.runtimes[sid].loop.mode.mode_id, "ask")
+
+        self.assertTrue(self.rpc("mode.switch", session_id=sid, mode_id="build").ok)
+        stale = self.rpc("turn.start", session_id=sid, user_input="stale", expected_mode_id="ask")
+        self.assertEqual(stale.error.code, "conflict")
+        self.assertFalse(self.runtimes[sid].active)
+        self.assertTrue(self.rpc("session.close", session_id=sid).ok)
+        self.assertTrue(self.rpc("session.resume", session_id=sid).ok)
+        self.assertEqual(self.runtimes[sid].loop.mode.mode_id, "build")
+        other = self.create_session(**params, mode_id="plan")
+        self.assertEqual(self.runtimes[other].loop.mode.mode_id, "plan")
+        self.assertEqual(self.store.load(parent.session_id).mode_id, "plan")
+        self.assertEqual(self.runtimes[self.create_session()].loop.mode.mode_id, "build")
 
     def test_fork_freezes_completed_prefix_and_stays_inside_workspace(self):
         parent = self.store.create(self.workspace)
@@ -554,7 +589,7 @@ class AppServerTests(unittest.TestCase):
         self.assertEqual(models.result["models"][0]["ref"], "test/test-model")
         self.assertEqual(
             [item["mode_id"] for item in modes.result["modes"]],
-            ["build", "plan"],
+            ["build", "plan", "ask"],
         )
         self.assertEqual(
             [item["profile_id"] for item in permissions.result["profiles"]],

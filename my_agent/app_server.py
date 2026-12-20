@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from .config import ConfiguredModel
 from .control import ApprovalDecision
-from .modes import CollaborationMode
+from .modes import ASK_MODE, CollaborationMode
 from .permissions import PERMISSION_PROFILES, get_permission_profile
 from .protocol import (
     AbortTurnCommand,
@@ -266,7 +266,7 @@ class AppServer:
         if anchor is None:
             raise ValueError("missing side chat anchor")
         return {"through": parent.fork_boundary(anchor), "end_offset": anchor.start + anchor.length,
-                "quote": anchor.quote(parent.messages), "mode_id": parent.mode_id,
+                "quote": anchor.quote(parent.messages), "mode_id": ASK_MODE.mode_id,
                 "provider_id": parent.provider_id, "model_id": parent.model_id}
 
     def _create_session(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -312,6 +312,9 @@ class AppServer:
                 parent = self._side_source(self._required_string(params, "parent_session_id"))
                 if "through" not in params:
                     raise ValueError("missing fork boundary")
+                parent_ref = f"{parent.provider_id}/{parent.model_id}"
+                if model_ref is None and any(model.ref == parent_ref for model in self._models):
+                    model_ref = parent_ref
             state = self.session_store.create(self.workspace, parent=parent, through=params.get("through", 0), anchor=anchor)
             if title is not None:
                 state.title = title
@@ -588,10 +591,11 @@ class AppServer:
         return {"status": self.agent_service.cancel_compaction(session_id, operation_id)}
 
     def _start_turn(self, params: dict[str, Any]) -> dict[str, Any]:
-        self._check_params(params, required={"session_id", "user_input"}, optional={"skills"})
+        self._check_params(params, required={"session_id", "user_input"}, optional={"skills", "expected_mode_id"})
         command = StartTurnCommand(
             session_id=self._required_string(params, "session_id"),
             user_input=self._required_string(params, "user_input"),
+            expected_mode_id=self._optional_string(params, "expected_mode_id"),
             skills=validate_skill_names(params.get("skills", [])),
         )
         return self._dispatch_command(command)
@@ -776,6 +780,11 @@ class AppServer:
         sandbox_mode: str | None = None,
     ) -> None:
         self._require_workspace(state)
+        # Server launch flags are not implicit mode or permission overrides for a fork.
+        if state.parent_session_id:
+            mode_id = mode_id or state.mode_id
+            permission_profile_id = permission_profile_id or state.permission_profile_id
+            sandbox_mode = sandbox_mode or state.sandbox_mode
         runtime = self._runtime_factory(
             state,
             model_ref,

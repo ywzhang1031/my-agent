@@ -252,6 +252,9 @@ class AgentService:
             self._rename_session(handle, command.title)
             return
         if isinstance(command, StartTurnCommand):
+            # Validate under operation_lock so a concurrent mode.switch cannot slip in.
+            if command.expected_mode_id is not None and command.expected_mode_id != runtime.loop.mode.mode_id:
+                raise RuntimeError("会话模式已变化，请确认当前模式后重新发送")
             self._start_turn(
                 handle,
                 StartTurn(

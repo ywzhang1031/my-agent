@@ -18,7 +18,7 @@ from .output_checkpoint import OutputCheckpoint
 from .project_memory import ProjectMemory
 from .rules import ProjectRules, rules_from_dict
 from .skills import TurnSkills, skills_from_dict
-from .modes import BUILD_MODE
+from .modes import ASK_MODE, BUILD_MODE
 from .permissions import DEFAULT_PERMISSION_PROFILE_ID, get_permission_profile
 from .sandbox import DEFAULT_SANDBOX_MODE, SANDBOX_MODES
 
@@ -198,6 +198,7 @@ class SessionStore:
         )
         if parent is not None and anchor is not None:
             state.parent_session_id = parent.session_id
+            state.mode_id = ASK_MODE.mode_id
             state.fork_message_count = through
             state.fork_anchor = anchor
             state.messages = copy.deepcopy(parent.messages[:anchor.message_index])

@@ -105,7 +105,7 @@ SLASH_COMMANDS = (
     SlashCommand("/skills", "Choose skills for the next turn; list sources and validation issues"),
     SlashCommand("/verification", "Show committed changes and validation evidence"),
     SlashCommand("/model", "Choose the model"),
-    SlashCommand("/mode", "Choose Build or Plan mode"),
+    SlashCommand("/mode", "Choose Build, Plan or Ask mode"),
     SlashCommand("/permissions", "Choose the permission profile"),
     SlashCommand("/grants", "Review runtime permission grants"),
     SlashCommand("/goal", "Show or clear the current goal"),
@@ -247,7 +247,7 @@ def _add_runtime_options(
         "--mode",
         choices=[mode.mode_id for mode in COLLABORATION_MODES],
         default=None,
-        help="Collaboration mode. New sessions default to build.",
+        help="Collaboration mode. New main sessions default to build; side chats default to ask.",
     )
     parser.add_argument(
         "--permission-profile",

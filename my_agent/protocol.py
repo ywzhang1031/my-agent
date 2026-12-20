@@ -87,6 +87,7 @@ class RenameSessionCommand(AgentCommand):
 @dataclass(frozen=True, kw_only=True)
 class StartTurnCommand(AgentCommand):
     user_input: str = ""
+    expected_mode_id: str | None = None
     skills: tuple[str, ...] = ()
     retry: bool = False
     approved_plan_id: str | None = None
