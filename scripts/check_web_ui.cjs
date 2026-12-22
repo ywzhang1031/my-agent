@@ -643,7 +643,8 @@ async function checkSideManagement(page, parentID, sideID, out) {
     await side.locator('#command-choices [data-value="ask"]').click();
     assert.equal(await sideMode('ask').getAttribute('aria-pressed'), 'true');
     assert(!requests.slice(beforeSide).some(r => r.method === 'session.create'));
-    await side.locator('#model-menu-trigger').click();
+    assert(await side.locator('#effort-menu-trigger').isHidden());
+    await side.locator('#composer #model-menu-trigger').click();
     await side.locator('#model-menu [data-value="scripted/side-model"]').click();
     await prompt.fill('later parent message');
     await prompt.press('Enter');
@@ -651,6 +652,8 @@ async function checkSideManagement(page, parentID, sideID, out) {
     await side.locator('#prompt-input').fill('side-only probe');
     await side.locator('#send-prompt').click();
     await side.locator('#stop-turn').waitFor();
+    assert(await side.locator('#model-menu-trigger').isDisabled());
+    assert(await side.locator('#send-prompt').isHidden());
     const fork = requests.slice(beforeSide).find(r => r.method === 'session.create').params;
     assert.equal(fork.mode_id, 'ask');
     assert.equal(fork.model_ref, 'scripted/side-model');

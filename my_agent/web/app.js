@@ -49,6 +49,13 @@ const elements = {
   modelMenuTrigger: document.querySelector("#model-menu-trigger"),
   modelMenuValue: document.querySelector("#model-menu-value"),
   modelMenu: document.querySelector("#model-menu"),
+  modelOptions: document.querySelector("#model-options"),
+  modelSource: document.querySelector("#model-source"),
+  effortMenuTrigger: document.querySelector("#effort-menu-trigger"),
+  effortMenuValue: document.querySelector("#effort-menu-value"),
+  effortMenu: document.querySelector("#effort-menu"),
+  modelDetails: document.querySelector("#model-details"),
+  refreshModels: document.querySelector("#refresh-models"),
   permissionMenuTrigger: document.querySelector("#permission-menu-trigger"),
   permissionMenuValue: document.querySelector("#permission-menu-value"),
   permissionMenu: document.querySelector("#permission-menu"),
@@ -114,6 +121,8 @@ const elements = {
 const state = {
   sessions: [],
   models: [],
+  discoveryEnabled: false,
+  checkingModels: false,
   modes: [],
   permissionProfiles: [],
   sandboxProfiles: [],
@@ -294,6 +303,7 @@ const composerCommands = [
   { name: "/context", description: "查看上下文用量", run: () => revealInspector(elements.contextPercent) },
   { name: "/status", description: "查看会话状态", run: () => revealInspector(elements.sessionStatus) },
   { name: "/model", description: "选择模型", choices: modelChoices, current: () => elements.modelMenuTrigger.dataset.value, select: switchModel },
+  { name: "/effort", description: "选择推理强度", choices: effortChoices, current: currentEffort, select: switchEffort },
   { name: "/mode", description: "选择协作模式", choices: modeChoices, current: () => state.selectedSession?.mode_id, select: switchMode },
   { name: "/permissions", description: "选择权限策略", choices: permissionChoices, current: () => elements.permissionMenuTrigger.dataset.value, select: switchPermissionProfile },
   { name: "/sandbox", description: "选择命令沙箱", choices: sandboxChoices, current: () => elements.sandboxMenuTrigger.dataset.value, select: switchSandbox },
@@ -1101,8 +1111,87 @@ function closeSessionMenu() {
   }
 }
 
+const effortLabels = { none: "关闭", low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高" };
+const discoveryLabels = {local: "本地配置", custom: "自定义端点", missing_key: "未配置 Key",
+  auth_error: "凭据无效", unavailable: "刷新失败", ok: "已同步"};
+
+function selectedModel() {
+  return state.models.find(m => m.ref === elements.modelMenuTrigger.dataset.value);
+}
+
+function currentEffort() {
+  return state.selectedSession?.reasoning_effort || selectedModel()?.default_effort;
+}
+
+function effortChoices() {
+  const model = selectedModel();
+  return (model?.effort_levels || []).map(value => ({
+    value, label: effortLabels[value] || value, description: value + (value === model.default_effort ? " · 默认" : ""),
+  }));
+}
+
+function switchEffort(effort) {
+  if (effort !== currentEffort()) return switchModel(selectedModel().ref, effort);
+}
+
 function modelChoices() {
-  return state.models.map(m => ({ value: m.ref, label: m.ref, description: m.description }));
+  return state.models.map(m => {
+    const status = m.listed === false ? "目录未列出" :
+      m.discovery?.status !== "ok" ? discoveryLabels[m.discovery?.status] : "";
+    return {value: m.ref, label: m.description,
+      description: [m.ref, formatTokens(m.api?.context_window || m.context_window_tokens),
+        m.api?.input_modalities?.includes("image") && "图文", status].filter(Boolean).join(" · ")};
+  });
+}
+
+function responseLabel(session) {
+  const last = session?.last_model_response;
+  if (!last) return "暂无记录";
+  if (!last.response_model_id) return "API 未返回模型 ID";
+  const id = last.provider_id + "/" + last.response_model_id;
+  return id + (last.reasoning_effort ? " · " + last.reasoning_effort : "");
+}
+
+function renderModelDetails() {
+  const m = selectedModel();
+  if (!m) return;
+  const source = m.discovery;
+  const time = source?.updated_at ? formatTime(source.updated_at * 1000) : "";
+  elements.modelSource.textContent = [discoveryLabels[source?.status] || "本地配置",
+    time && (source.status === "ok" ? time : "上次 " + time)].filter(Boolean).join(" · ");
+  const rows = [
+    ["请求模型", m.model_id],
+    ["最近响应", responseLabel(state.selectedSession)],
+    ["构建版本", m.api?.version || (m.api?.name ? "目录仅返回展示名" : "未提供")],
+    ["输出上限", [m.api?.max_output_tokens && "API " + formatTokens(m.api.max_output_tokens),
+      "本地 " + formatTokens(m.max_output_tokens)].filter(Boolean).join(" · ")],
+  ];
+  if (m.release_note) rows.splice(3, 0, ["官方记录", m.release_note]);
+  elements.modelDetails.replaceChildren(...rows.flatMap(([label, value]) => {
+    const term = document.createElement("dt"), detail = document.createElement("dd");
+    term.textContent = label;
+    detail.textContent = value;
+    return [term, detail];
+  }));
+}
+
+async function refreshModels(force = false) {
+  if (!state.discoveryEnabled || state.checkingModels) return;
+  state.checkingModels = true;
+  elements.refreshModels.disabled = true;
+  try {
+    const result = await rpc("model.list", {refresh: force ? "force" : "due"});
+    const focus = elements.modelOptions.contains(document.activeElement) ? document.activeElement.dataset.value : null;
+    state.models = result.models;
+    renderModelCatalog();
+    updateControls();
+    if (focus) [...elements.modelOptions.children].find(b => b.dataset.value === focus)?.focus();
+  } catch (error) {
+    if (force) showToast("模型目录刷新失败，保留当前列表：" + error.message);
+  } finally {
+    elements.refreshModels.disabled = false;
+    state.checkingModels = false;
+  }
 }
 
 function modeChoices() {
@@ -1132,8 +1221,18 @@ function fillChoices(menu, options, onSelect) {
   menu.replaceChildren(...options.map(option => createChoiceOption({ ...option, onSelect })));
 }
 
+async function selectForComposer(select, value) {
+  const session = state.selectedSession;
+  await select(value);
+  const active = document.activeElement;
+  if (session === state.selectedSession && (active === document.body || active?.closest(".composer-toolbar [hidden]"))) {
+    elements.promptInput.focus({preventScroll: true});
+  }
+}
+
 function renderModelCatalog() {
-  fillChoices(elements.modelMenu, modelChoices(), switchModel);
+  fillChoices(elements.modelOptions, modelChoices(), value => selectForComposer(switchModel, value));
+  elements.refreshModels.hidden = !state.discoveryEnabled;
   if (!elements.modelMenuTrigger.dataset.value && state.models[0]) {
     setChoiceMenuValue(
       elements.modelMenuTrigger,
@@ -1237,6 +1336,7 @@ function closeChoiceMenus(except = null) {
   for (const [trigger, menu] of [
     [elements.sandboxMenuTrigger, elements.sandboxMenu],
     [elements.modelMenuTrigger, elements.modelMenu],
+    [elements.effortMenuTrigger, elements.effortMenu],
     [elements.permissionMenuTrigger, elements.permissionMenu],
   ]) {
     if (menu === except) continue;
@@ -1247,8 +1347,15 @@ function closeChoiceMenus(except = null) {
 
 function openChoiceMenu(trigger, menu, direction = 1) {
   if (trigger.disabled) return;
+  closeCommandMenu();
   closeChoiceMenus(menu);
   menu.hidden = false;
+  if (menu === elements.modelMenu) renderModelDetails();
+  if (menu === elements.effortMenu) {
+    fillChoices(menu, effortChoices(), value => selectForComposer(switchEffort, value));
+    const current = [...menu.children].find(option => option.dataset.value === currentEffort());
+    current?.setAttribute("aria-selected", "true");
+  }
   trigger.setAttribute("aria-expanded", "true");
   const options = [...menu.querySelectorAll(".choice-menu-option:not(:disabled)")];
   const selected = options.find((option) => option.getAttribute("aria-selected") === "true");
@@ -1279,6 +1386,11 @@ function openCommandChoices(command) {
 }
 
 function bindChoiceMenu(trigger, menu) {
+  trigger.parentElement.addEventListener("focusout", event => {
+    if (!menu.hidden && event.relatedTarget && !trigger.parentElement.contains(event.relatedTarget)) {
+      closeChoiceMenus();
+    }
+  });
   trigger.addEventListener("click", () => {
     if (menu.hidden) openChoiceMenu(trigger, menu);
     else closeChoiceMenus();
@@ -1351,20 +1463,33 @@ function updateControls() {
   }
   elements.sendPrompt.disabled = !enabled || busy || pending;
   elements.stopTurn.hidden = compacting || !sessionID || !state.busySessions.has(sessionID);
-  elements.modelMenuTrigger.disabled = !enabled || busy || pending;
+  elements.modelMenuTrigger.disabled = elements.promptInput.disabled;
   elements.permissionMenuTrigger.disabled = !enabled || busy || pending;
   elements.sandboxMenuTrigger.disabled = busy || pending || !state.sandboxProfiles.length;
 
   if (session?.provider_id && session?.model_id) {
     const modelRef = `${session.provider_id}/${session.model_id}`;
     const model = state.models.find((item) => item.ref === modelRef);
+    const hasEffort = Boolean(model?.effort_levels?.length);
+    if (elements.modelMenuTrigger.disabled || elements.modelMenuTrigger.dataset.value !== modelRef ||
+        (!hasEffort && !elements.effortMenu.hidden)) closeChoiceMenus();
     setChoiceMenuValue(
       elements.modelMenuTrigger,
       elements.modelMenuValue,
       elements.modelMenu,
       modelRef,
-      model?.model_id || session.model_id,
+      hasEffort ? model.description.replace(/^DeepSeek-(.+)-(.+)$/, "DeepSeek $1 $2") : session.model_id,
     );
+    elements.modelMenuTrigger.title = "选择模型：" + modelRef;
+    elements.effortMenuTrigger.parentElement.hidden = !hasEffort;
+    elements.effortMenuTrigger.disabled = elements.modelMenuTrigger.disabled || !hasEffort;
+    if (hasEffort) {
+      const effort = currentEffort();
+      const label = effortLabels[effort] || effort || "默认";
+      setChoiceMenuValue(elements.effortMenuTrigger, elements.effortMenuValue, elements.effortMenu, effort, label);
+      elements.effortMenuTrigger.title = "推理强度：" + label;
+    }
+    if (!elements.modelMenu.hidden) renderModelDetails();
   }
   if (session?.permission_profile_id) {
     setChoiceMenuValue(
@@ -1458,6 +1583,8 @@ function updateControls() {
     ["会话", session ? sessionDisplayName(session) : "未选择"],
     ["状态", session ? status : "未选择"],
     ["模型", session?.model_id && `${session.provider_id}/${session.model_id}`],
+    ["推理强度", currentEffort() || "未指定"],
+    ["最近响应", responseLabel(session)],
     ["模式", session?.mode_id],
     ["权限", permissionLabels[session?.permission_profile_id] || session?.permission_profile_id],
     ["沙箱", sandboxLabels[session?.sandbox_mode] || session?.sandbox_mode],
@@ -2385,6 +2512,7 @@ function createSession() {
   state.selectedSession = {
     session_id: null, title: "", message_count: 0,
     provider_id: model?.provider_id, model_id: model?.model_id,
+    reasoning_effort: previous?.reasoning_effort || model?.default_effort,
     mode_id: previous?.mode_id || "build",
     permission_profile_id: elements.permissionMenuTrigger.dataset.value,
     sandbox_mode: elements.sandboxMenuTrigger.dataset.value,
@@ -2576,7 +2704,7 @@ async function startTurn(userInput) {
     return;
   }
   const compact = command?.name === "/compact";
-  const expectedMode = state.selectedSession.mode_id;
+  const {mode_id, provider_id, model_id, reasoning_effort} = state.selectedSession;
   const skills = [...state.selectedSkills];
   state.navigationRevision += 1;
   state.sending = true;
@@ -2605,6 +2733,7 @@ async function startTurn(userInput) {
       state.draftCreation ||= { id: requestID(), params: {
         title: draft.title || Array.from(text.replace(/\s+/g, " ")).slice(0, 60).join(""),
         model_ref: `${draft.provider_id}/${draft.model_id}`,
+        reasoning_effort: draft.reasoning_effort || undefined,
         mode_id: draft.mode_id, permission_profile_id: draft.permission_profile_id,
         sandbox_mode: draft.sandbox_mode,
         ...(sideClient ? { parent_session_id: sideParent, through: forkBoundary, anchor: sourceAnchor } : {}),
@@ -2628,7 +2757,9 @@ async function startTurn(userInput) {
     updateControls();
     renderSessionList();
     await rpc("turn.start", {
-      session_id: sessionID, user_input: text, skills, expected_mode_id: expectedMode,
+      session_id: sessionID, user_input: text, skills, expected_mode_id: mode_id,
+      expected_model_ref: `${provider_id}/${model_id}`,
+      expected_reasoning_effort: reasoning_effort || undefined,
     });
     chatView.accepted();
     state.selectedSkills.clear();
@@ -2675,20 +2806,26 @@ async function switchMode(modeID) {
   }
 }
 
-async function switchModel(modelRef) {
+async function switchModel(modelRef, effort) {
   const sessionID = selectedSessionID();
+  const model = state.models.find((item) => item.ref === modelRef);
+  if (!model || state.sending || (model.ref === elements.modelMenuTrigger.dataset.value && !effort)) return;
   if (!sessionID && state.selectedSession) {
-    const model = state.models.find((item) => item.ref === modelRef);
-    if (model) Object.assign(state.selectedSession, { provider_id: model.provider_id, model_id: model.model_id });
+    Object.assign(state.selectedSession, {provider_id: model.provider_id, model_id: model.model_id,
+      reasoning_effort: effort || model.default_effort});
     updateControls();
     return;
   }
   if (!sessionID) return;
+  state.sending = true;
+  updateControls();
   try {
-    await rpc("model.switch", { session_id: sessionID, model_ref: modelRef });
+    await rpc("model.switch", {session_id: sessionID, model_ref: modelRef, reasoning_effort: effort});
   } catch (error) {
-    updateControls();
     showToast(`模型切换失败：${error.message}`);
+  } finally {
+    state.sending = false;
+    updateControls();
   }
 }
 
@@ -2859,6 +2996,7 @@ async function saveCredential(event) {
     state.credentialRequest = null;
     state.selectedSession = result.session;
     if (result.credentials_path) state.credentialsPath = result.credentials_path;
+    void refreshModels(true);
     addActivity(
       `${result.provider_id} 凭据已保存`,
       result.credentials_path || "Agent 凭据文件",
@@ -3121,7 +3259,9 @@ async function handleEvent(event) {
       if (sessionID === selectedSessionID()) {
         state.selectedSession.provider_id = payload.provider_id;
         state.selectedSession.model_id = payload.model_id;
+        state.selectedSession.reasoning_effort = payload.reasoning_effort;
         updateControls();
+        refreshContext();
       }
       addActivity(eventLabel(sessionID, "模型已切换"), `${payload.provider_id}/${payload.model_id}`, "success");
       break;
@@ -3378,6 +3518,8 @@ function bindUI() {
     }
   });
   bindChoiceMenu(elements.modelMenuTrigger, elements.modelMenu);
+  bindChoiceMenu(elements.effortMenuTrigger, elements.effortMenu);
+  elements.refreshModels.addEventListener("click", () => refreshModels(true));
   bindChoiceMenu(elements.permissionMenuTrigger, elements.permissionMenu);
   bindChoiceMenu(elements.sandboxMenuTrigger, elements.sandboxMenu);
   document.addEventListener("pointerdown", (event) => {
@@ -3476,6 +3618,7 @@ async function initialize() {
       rpc("session.list"),
     ]);
     state.models = models.models || [];
+    state.discoveryEnabled = models.discovery_enabled;
     state.credentialsPath = models.credentials_path || "";
     state.modes = modes.modes || [];
     state.permissionProfiles = permissions.profiles || [];
@@ -3510,7 +3653,8 @@ async function initialize() {
         createSession();
         state.selectedSession.mode_id = source.mode_id;
         if (state.models.some(m => m.provider_id === source.provider_id && m.model_id === source.model_id)) {
-          Object.assign(state.selectedSession, { provider_id: source.provider_id, model_id: source.model_id });
+          Object.assign(state.selectedSession, { provider_id: source.provider_id, model_id: source.model_id,
+            reasoning_effort: source.reasoning_effort || undefined });
         }
         updateControls();
       }
@@ -3520,6 +3664,11 @@ async function initialize() {
       const first = state.sessions.find(session => !session.parent_session_id);
       if (first) await selectSession(first.session_id);
       else createSession();
+    }
+    if (state.discoveryEnabled) {
+      void refreshModels();
+      window.setInterval(() => { if (!document.hidden) void refreshModels(); }, 6 * 60 * 60 * 1000);
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) void refreshModels(); });
     }
     await refreshSkills();
   } catch (error) {

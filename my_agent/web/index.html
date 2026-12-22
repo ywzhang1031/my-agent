@@ -54,22 +54,6 @@
               </button>
               <div class="choice-menu-popover" id="sandbox-menu" role="listbox" aria-label="选择命令沙箱" hidden></div>
             </div>
-            <div class="choice-menu model-menu">
-              <button
-                class="choice-menu-trigger"
-                id="model-menu-trigger"
-                type="button"
-                aria-haspopup="listbox"
-                aria-expanded="false"
-                aria-controls="model-menu"
-                disabled
-              >
-                <span class="choice-menu-kicker">模型</span>
-                <span class="choice-menu-value" id="model-menu-value">未选择</span>
-                <span class="choice-menu-chevron" aria-hidden="true">⌄</span>
-              </button>
-              <div class="choice-menu-popover" id="model-menu" role="listbox" aria-label="选择模型" hidden></div>
-            </div>
             <div class="choice-menu permission-menu">
               <button
                 class="choice-menu-trigger"
@@ -171,8 +155,43 @@
           <div class="command-menu" id="command-choices" role="listbox" aria-label="设置选项" tabindex="-1" hidden></div>
           <textarea id="prompt-input" rows="1" placeholder="输入任务，或 / 选择命令" aria-label="输入任务"
             aria-autocomplete="list" aria-controls="command-menu" disabled></textarea>
-          <button class="icon-button stop-button" id="stop-turn" type="button" title="停止" aria-label="停止" hidden>■</button>
-          <button class="send-button" id="send-prompt" type="submit" title="发送" aria-label="发送" disabled>↑</button>
+          <div class="composer-toolbar">
+            <div class="choice-menu model-menu">
+              <button class="choice-menu-trigger" id="model-menu-trigger" type="button"
+                aria-haspopup="dialog" aria-expanded="false" aria-controls="model-menu" disabled>
+                <span class="sr-only">选择模型：</span>
+                <span class="choice-menu-value" id="model-menu-value">未选择</span>
+                <svg aria-hidden="true" viewBox="0 0 24 24" class="picker-chevron"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+              <div class="choice-menu-popover" id="model-menu" role="dialog" aria-label="模型" hidden>
+                <div class="catalog-heading">
+                  <strong>模型</strong>
+                  <span id="model-source"></span>
+                  <button class="icon-button" id="refresh-models" type="button" title="刷新模型目录" aria-label="刷新模型目录">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
+                  </button>
+                </div>
+                <div id="model-options" role="listbox" aria-label="选择模型"></div>
+                <dl id="model-details"></dl>
+              </div>
+            </div>
+            <div class="choice-menu effort-menu" hidden>
+              <button class="choice-menu-trigger" id="effort-menu-trigger" type="button"
+                aria-haspopup="listbox" aria-expanded="false" aria-controls="effort-menu" disabled>
+                <span class="sr-only">推理强度：</span>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 21v-6"/><path d="M12 21V9"/><path d="M19 21V3"/></svg>
+                <span class="choice-menu-value" id="effort-menu-value"></span>
+                <svg aria-hidden="true" viewBox="0 0 24 24" class="picker-chevron"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+              <div class="choice-menu-popover" id="effort-menu" role="listbox" aria-label="推理强度" hidden></div>
+            </div>
+            <button class="icon-button stop-button" id="stop-turn" type="button" title="停止" aria-label="停止" hidden>
+              <svg aria-hidden="true" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/></svg>
+            </button>
+            <button class="send-button" id="send-prompt" type="submit" title="发送" aria-label="发送" disabled>
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>
+            </button>
+          </div>
         </form>
       </section>
 
@@ -313,5 +332,44 @@
     <div class="backdrop" id="backdrop" hidden></div>
     <button id="ask-selection" type="button" hidden>在侧边聊天中提问</button>
     <div class="toast" id="toast" role="status" hidden></div>
+    <!-- Inline icons from Lucide (https://lucide.dev).
+    ISC License
+
+    Copyright (c) 2026 Lucide Icons and Contributors
+
+    Permission to use, copy, modify, and/or distribute this software for any
+    purpose with or without fee is hereby granted, provided that the above
+    copyright notice and this permission notice appear in all copies.
+
+    THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+    WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+    MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+    ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+    WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+    ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+    OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+    The MIT License (MIT) for ArrowUp, ChevronDown and Square
+
+    Copyright (c) 2013-present Cole Bemis
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+    -->
   </body>
 </html>

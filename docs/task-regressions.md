@@ -30,11 +30,17 @@
 ```bash
 node scripts/check_web_ui.cjs
 node scripts/check_web_drafts.cjs
+node scripts/check_web_models.cjs
 ```
 
 如 Playwright 在共享依赖目录，设置 `NODE_PATH` 指向该目录。脚本自行启动随机端口的临时服务，
 验证空草稿不落盘、首次发送命名、双击去重、手动标题、断网后同 ID 重试、刷新和桌面/手机布局。
 退出时关闭测试服务与浏览器。截图写到 gitignored `.my-agent/ui-checks/`。
+
+`check_web_models.cjs` 在临时工作区替换模型目录 HTTP 请求和 DeepSeek 流式传输，
+通过实际 Web、RPC、会话存储和 adapter 检查模型 ID、档位、响应标识、重载和窄屏菜单，
+以及输入框切换档位后的草稿、光标和主侧聊独立性。
+脚本中的 `flash-fixture-build` 是离线测试数据，不代表真实 API 版本。
 
 审批回归让两个标签页分别发起不同的补丁请求。切换主聊、刷新页面和重建侧聊 iframe 后，
 核对请求 ID、补丁预览和实际文件；只允许一次的文件应写入，两次拒绝的文件均不应出现。

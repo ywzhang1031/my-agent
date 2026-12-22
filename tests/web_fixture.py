@@ -1,6 +1,7 @@
 """Offline Web smoke server. All sessions and tools live in a temporary workspace."""
 from __future__ import annotations
 
+import os
 import signal
 import sys
 import tempfile
@@ -8,6 +9,7 @@ import threading
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from my_agent.agent_loop import AgentLoop
 from my_agent.app_server import AppServer
@@ -26,6 +28,32 @@ from my_agent.summarization import INSTRUCTIONS
 from my_agent.trace import TraceRecorder
 from my_agent.web_server import LocalWebServer
 from my_agent.workspace import Workspace
+
+
+def serve_model_catalog(root):
+    from my_agent.cli import _build_app_server, build_parser
+    from my_agent.config import load_runtime_config
+    from my_agent.model_catalog import ModelCatalog
+    from my_agent.providers.deepseek import DeepSeekAdapter
+    from test_model_catalog import FLASH
+
+    def stream(_self, payload, _cancel):
+        text = f"Offline: {payload['model']} / {payload.get('reasoning_effort', 'none')}"
+        yield {"model": "flash-fixture-build", "choices": [{"delta": {"content": text}, "finish_reason": "stop"}]}
+
+    with (patch.dict(os.environ, DEEPSEEK_API_KEY="fixture", OPENAI_API_KEY=""),
+          patch("my_agent.model_catalog.fetch_models", return_value=[
+              FLASH, {**FLASH, "id": "deepseek-v4-pro", "name": "DeepSeek-V4-Pro", "input_modalities": ["text"]}]),
+          patch.object(DeepSeekAdapter, "_stream_once", stream)):
+        args = build_parser().parse_args(["ui", "--workspace", str(root)])
+        args.runtime_config = load_runtime_config(root / "config.json", root / "credentials.json")
+        args.model_catalog = ModelCatalog(args.runtime_config)
+        server = LocalWebServer(_build_app_server(args), port=0)
+        print(server.url, flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
 
 
 def main():
@@ -94,6 +122,8 @@ def main():
           tempfile.TemporaryDirectory(prefix="my-agent-web-test-")) as temporary:
         root = Path(temporary)
         root.mkdir(exist_ok=True)
+        if "--models" in sys.argv:
+            return serve_model_catalog(root)
         (root / "AGENTS.md").write_text("Use the offline fixture. Do not call external services.\n", encoding="utf-8")
         skills = root / ".agents" / "skills"
         for name, metadata in (

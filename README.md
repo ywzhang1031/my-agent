@@ -120,7 +120,7 @@ CLI 提供 `ask`、`chat`、`resume`、本地 Web `ui` 和 transport-facing `ser
 ```bash
 export DEEPSEEK_API_KEY=...
 .venv/bin/python cli.py ask \
-  --model deepseek-v4-flash \
+  --model deepseek-flash \
   --workspace . \
   "Inspect this repo and suggest what to test."
 ```
@@ -155,7 +155,8 @@ DEEPSEEK_API_KEY=... .venv/bin/python cli.py ui --workspace . --open-browser
 - `apply_patch` / `exec_command` 的 once/session/deny 审批
 - Plan mode 计划正文、执行或修改操作
 - 当前 Goal 的目标、步骤和状态，以及 idle 时的显式清除操作
-- provider/model 与 Build、Plan、Ask 模式切换；模型、权限和 sandbox 使用紧凑、可键盘导航的弹出菜单
+- 主聊、侧聊都可在输入框右下角分别切换模型和推理强度。点击模型名可刷新目录、查看最近响应；只有支持调节强度的模型才显示档位菜单。上下键浏览，Enter 选择，Esc 收起。
+- Build、Plan、Ask 模式切换；权限和 sandbox 使用紧凑、可键盘导航的弹出菜单
 - `supervised` / `accept_edits` / `trusted` 权限策略切换
 - 分类 context 使用量、pending turn 的 retry/abort 和运行中 turn 的 interrupt
 - 在输入框键入 `/` 打开本地命令列表，输入 `/co` 可筛选。用上下键选中、Tab 补全、Enter 确认，也可直接点选。选中 `/compact` 只填入命令，可继续写重点；再次按 Enter 或点发送才请求压缩。
@@ -164,7 +165,7 @@ DEEPSEEK_API_KEY=... .venv/bin/python cli.py ui --workspace . --open-browser
 - **侧聊模式**：新侧聊默认 Ask，只读追问。用侧聊输入框上的按钮或 `/mode` 切到 Plan 讨论方案，或切到 Build 实施。已创建的侧聊保留自己的模式，切换不影响主聊。新侧聊默认使用 `supervised` 和 `workspace-write`，不继承主聊的高权限设置。Build 写入的文件对主聊同样可见。
 - **管理侧聊**：原文旁和侧栏同步显示运行中、待审批、待处理、待确认计划或已完成等状态。侧聊行末「⋯」可重命名、归档或删除。归档会关闭该侧聊并收起原文链接；展开「已归档」，点标题可定位原文，点「⋯ → 恢复」后可继续原对话。历史消息、选区和本地草稿保留，运行时授权不保留。
 - 删除需二次确认，只清理目标侧聊的记录、工具输出、轨迹及本浏览器草稿，不删除主聊或其他追问，也不回滚工作区文件。未发送过的草稿只在浏览器本地删除。运行中、压缩中或有未完成回合时，须先处理该任务再归档或删除。
-- `/model`、`/mode`、`/permissions`、`/sandbox` 在输入框上方展开选项；当前值带勾。上下键浏览，Enter 或 Tab 确认，Esc 返回命令列表。草稿里的选择不会创建会话；已有会话沿用顶部控件的切换逻辑。
+- `/model`、`/effort`、`/mode`、`/permissions`、`/sandbox` 在输入框上方展开选项；当前值带勾。上下键浏览，Enter 或 Tab 确认，Esc 返回命令列表。草稿里的选择不会创建会话；已有会话与按钮共用切换逻辑。
 - `/status` 查看本会话的模型、模式、权限和沙箱；`/context`、`/goal`、`/rules`、`/verify`、`/skills` 定位到对应面板。`/rename` 编辑名称，`/new` 打开草稿。这些命令不作为消息发送。
 - 在 Web 的 `/context` 面板展开「历史压缩摘要」，可以看到当前已保存的摘要原文和它覆盖的历史消息数。展开才调用只读 RPC `context.summary`；查看、收起或刷新都不会生成新摘要。当前 turn 的工具输出检查点不是历史摘要，不在这里展示。
 - 手动压缩期间，查看同一会话的网页显示「正在压缩历史」并禁用发送；刷新通过 `session.read` 的 `projection.manual_compacting` 恢复显示。进程内状态通过非持久化事件 `context.manual_compaction_status` 同步，不代表 turn 或压缩成功。只有摘要提交后才发布 `context.compacted`。
@@ -224,8 +225,9 @@ DEEPSEEK_API_KEY=... .venv/bin/python cli.py serve --workspace .
 递增 `sequence`。response 与 event 之间不承诺全局先后顺序；客户端按 `request_id` 关联 RPC，
 按 `(session_id, sequence)` 处理事件。
 
-Web 在 `turn.start` 中传入可选参数 `expected_mode_id`。服务端启动前在同一会话锁内核对模式；
-如果另一窗口刚切换了模式，返回 `conflict`，不启动 turn。输入内容保留，确认模式后可重新发送。
+Web 在 `turn.start` 中传入可选的 `expected_mode_id`、`expected_model_ref` 和 `expected_reasoning_effort`。
+服务端启动前在同一会话锁内核对选择；如果另一窗口刚切换了模式、模型或档位，返回 `conflict`，
+不启动 turn。输入内容保留，确认后可重新发送。
 
 control plane 提供：
 
@@ -374,6 +376,7 @@ REPL 支持这些本地命令：
 - `/verification`：查看本轮已提交的修改与验证证据，不等于任务验收
 - `/goal`：查看当前结构化 Goal；idle 且没有 pending turn 时可以清除
 - `/model`：打开模型选择器，用上下方向键选择、`Enter` 切换、`Esc` 取消
+- `/effort`：切换当前模型的推理强度；`/summary` 可核对当前档位和最近响应的模型 ID
 - `/mode`：用同样的选择器切换 Build、Plan、Ask；running 或 pending turn 存在时拒绝切换
 - `/permissions`：切换 `supervised`、`accept_edits` 或 `trusted` 权限策略
 - `/grants`：查看并撤销当前 runtime 的精确 `allow_session` 授权
@@ -572,12 +575,30 @@ DeepSeek，但 CLI 只显示 `thinking...` 状态；使用 `--show-thinking` 才
 `trace.jsonl` 还会记录 provider retry、context compaction、pending turn 恢复和错误，后续
 可以用来做失败分析、eval 或训练数据整理。
 
-内置默认模型是 `deepseek/deepseek-v4-flash`。DeepSeek adapter 使用 Chat Completions API；
-OpenAI adapter 使用 Responses API。`/model` 会显示配置中所有已有 adapter 的 `provider/model`
-并支持跨 provider 切换。交互切换只允许发生在没有 running/pending turn 时；选择会保存到
-`session.json`，后续 `resume` 在没有显式 provider/model override 时继续使用该模型。
-默认通过 DeepSeek provider config 开启 thinking mode；可以在 `config.json` 的
-`providers.deepseek.options.thinking` 中配置，或通过 `--thinking disabled` 关闭。
+## 模型目录与推理强度
+
+默认使用 `deepseek/deepseek-flash`。旧会话里未单独配置的官方 `deepseek-v4-flash` 会解析到
+新 ID。DeepSeek 使用 Chat Completions，OpenAI 使用 Responses。主聊与侧聊各自保存模型和档位；
+有 running/pending turn 时不能切换。`session.create` 和 `model.switch` 可同时传入
+`model_ref` 与 `reasoning_effort`。切换模型时采用目标模型的默认档位。
+
+- Web 启动、回到前台以及页面可见时每 6 小时检查一次；模型菜单上的刷新按钮可手动检查。
+  交互 CLI 打开 `/model` 或 `/effort` 时按需检查。无客户端时不轮询。
+- `model.list` 无参数时只读本地快照；`refresh: "due"` 在过期时查询，`refresh: "force"`
+  手动刷新（5 秒内合并）。同一服务共享内存缓存。失败保留最近成功结果，5 分钟后可再次按需检查。
+- 只向已配 Key 的官方端点发送 `GET /models`，不跟随重定向，不发送会话内容。
+  自定义端点只使用本地配置。目录同步不修改配置文件、不切换当前模型、不提高本地输出预算。
+- [DeepSeek 目录](https://api-docs.deepseek.com/zh-cn/api/list-models/)可返回展示名、容量、输入类型和档位；
+  带完整文本、推理及容量信息的新 DeepSeek 模型可供选择。图文指模型能力，不代表此客户端支持上传图片。
+  [OpenAI 目录](https://developers.openai.com/api/reference/resources/models/methods/list)主要返回 ID；
+  只展示已配置的模型和目录列出的已适配 Responses 型号（如 GPT-6.3 Astra）。列出不代表生成请求已验证。
+- 菜单区分请求模型和当前会话最近一次收到的响应 `model` 字段。若厂商只给出别名，不能据此确认底层构建号。
+  带日期的「官方记录」来自 [DeepSeek 模型说明](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)，
+  是随代码附带的参考值，不是实测版本。旧会话没有该字段时，等下一次回答再显示。
+
+DeepSeek 默认开启 thinking，`--reasoning-effort` 支持 `none`（关闭）、`low`、`high`（默认）、`max`。
+也可以设置 `providers.deepseek.options.reasoning_effort` 或用 `--thinking disabled` 关闭。
+档位调整推理投入，不是对模型智力的评分。
 开启 thinking 且发生 tool calls 时，agent 会把
 `reasoning_content` 保存在内部 `AssistantMessage` 中，并在后续 API 请求里回传。
 OpenAI reasoning 默认使用配置中的 `medium` effort 和 `auto` summary，也可以用
@@ -606,6 +627,7 @@ OpenAI reasoning 默认使用配置中的 `medium` effort 和 `auto` summary，�
 - `control.py`：定义 cancellation、permission request 和 approval decision 契约
 - `session.py`：序列化统一 `Message`、context 状态和可重试的 `PendingTurn`
 - `config.py`：合并内置模型目录、用户 provider 配置和独立凭据，并解析 `provider/model`
+- `model_catalog.py`：查询官方模型元数据、合并本地配置和目录快照、区分能力来源
 - `context.py`：估算 token、保留 active turn，并摘要压缩较老的 completed turns
 - `goals.py`：校验单一当前 Goal 的完整快照、派生状态，并生成模型可读的结构化 context
 - `modes.py`：定义 collaboration mode 的 system instructions、tool allowlist 和 plan completion protocol
