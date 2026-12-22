@@ -8,7 +8,7 @@ import secrets
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .database import Database, RevisionConflict
 from .attempt_store import AttemptStore
@@ -21,6 +21,10 @@ from .skills import TurnSkills, skills_from_dict
 from .modes import ASK_MODE, BUILD_MODE
 from .permissions import DEFAULT_PERMISSION_PROFILE_ID, get_permission_profile
 from .sandbox import DEFAULT_SANDBOX_MODE, SANDBOX_MODES
+
+
+if TYPE_CHECKING:
+    from .provider import ModelProfile
 
 
 SESSION_TITLE_MAX_LENGTH = 80
@@ -95,6 +99,9 @@ class SessionState:
     last_output_tokens: int = 0
     provider_id: str | None = None
     model_id: str | None = None
+    reasoning_effort: str | None = None
+    model_limits: dict[str, int] = field(default_factory=dict)
+    last_model_response: dict[str, str | None] | None = None
     mode_id: str = BUILD_MODE.mode_id
     permission_profile_id: str = DEFAULT_PERMISSION_PROFILE_ID
     sandbox_mode: str = DEFAULT_SANDBOX_MODE
@@ -105,6 +112,12 @@ class SessionState:
     fork_message_count: int = 0
     fork_anchor: ForkAnchor | None = None
     archived: bool = False
+
+    def select_model(self, profile: ModelProfile) -> None:
+        self.provider_id = profile.provider_id
+        self.model_id = profile.model_id
+        self.reasoning_effort = profile.reasoning_effort
+        self.model_limits = {"context": profile.context_window_tokens, "output": profile.max_output_tokens}
 
     def fork_boundary(self, anchor: ForkAnchor) -> int:
         if anchor.message_index >= self.finished_message_count():
@@ -361,6 +374,9 @@ def session_from_dict(metadata: dict[str, Any], session_dir: Path, *, revision: 
         last_output_tokens=int(metadata.get("last_output_tokens", 0)),
         provider_id=metadata.get("provider_id"),
         model_id=metadata.get("model_id"),
+        reasoning_effort=metadata.get("reasoning_effort"),
+        model_limits=metadata.get("model_limits", {}),
+        last_model_response=metadata.get("last_model_response"),
         mode_id=str(metadata.get("mode_id", BUILD_MODE.mode_id)),
         permission_profile_id=get_permission_profile(
             str(
@@ -398,6 +414,9 @@ def session_to_dict(state: SessionState) -> dict[str, Any]:
         "last_output_tokens": state.last_output_tokens,
         "provider_id": state.provider_id,
         "model_id": state.model_id,
+        "reasoning_effort": state.reasoning_effort,
+        "model_limits": state.model_limits,
+        "last_model_response": state.last_model_response,
         "mode_id": state.mode_id,
         "permission_profile_id": state.permission_profile_id,
         "sandbox_mode": state.sandbox_mode,

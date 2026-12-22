@@ -23,7 +23,7 @@ class ProviderConfig:
 
 def create_provider_adapter(config: ProviderConfig) -> ProviderAdapter:
     if config.provider_id == "deepseek":
-        unknown = set(config.options) - {"thinking"}
+        unknown = set(config.options) - {"thinking", "reasoning_effort"}
         if unknown:
             raise ValueError(
                 f"unsupported DeepSeek provider options: {', '.join(sorted(unknown))}"
@@ -33,6 +33,7 @@ def create_provider_adapter(config: ProviderConfig) -> ProviderAdapter:
             model=config.model_id,
             base_url=config.base_url,
             thinking=config.options.get("thinking"),
+            reasoning_effort=config.options.get("reasoning_effort"),
             context_window_tokens=config.context_window_tokens,
             max_output_tokens=config.max_output_tokens,
         )

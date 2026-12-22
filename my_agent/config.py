@@ -14,22 +14,22 @@ from .skills import SkillSettings
 
 BUILTIN_CONFIG: dict[str, Any] = {
     "skills": {"discover_parents": True, "discover_personal": True, "paths": []},
-    "default_model": "deepseek/deepseek-v4-flash",
+    "default_model": "deepseek/deepseek-flash",
     "providers": {
         "deepseek": {
             "base_url": "https://api.deepseek.com",
             "api_key_env": "DEEPSEEK_API_KEY",
-            "default_model": "deepseek-v4-flash",
+            "default_model": "deepseek-flash",
             "options": {"thinking": "enabled"},
             "models": {
-                "deepseek-v4-flash": {
-                    "description": "DeepSeek V4 Flash",
-                    "context_window_tokens": 1_000_000,
+                "deepseek-flash": {
+                    "description": "DeepSeek V4.1 Flash",
+                    "context_window_tokens": 1_048_576,
                     "max_output_tokens": 64_000,
                 },
                 "deepseek-v4-pro": {
                     "description": "DeepSeek V4 Pro",
-                    "context_window_tokens": 1_000_000,
+                    "context_window_tokens": 1_048_576,
                     "max_output_tokens": 64_000,
                 },
             },
@@ -126,6 +126,11 @@ class RuntimeConfig:
         if provider is None:
             raise ValueError(f"unknown provider in config: {provider_id}")
         selected_model_id = model_id or provider.default_model
+        if (provider_id == "deepseek" and selected_model_id == "deepseek-v4-flash"
+                and selected_model_id not in provider.models
+                and provider.base_url.rstrip("/") == "https://api.deepseek.com"):
+            # Sessions created before the official Flash alias changed.
+            selected_model_id = "deepseek-flash"
         model = provider.models.get(selected_model_id)
         if model is None:
             raise ValueError(
@@ -153,6 +158,12 @@ def load_runtime_config(
     raw_config = copy.deepcopy(BUILTIN_CONFIG)
     if resolved_config_path.exists():
         _merge_config(raw_config, _read_json_object(resolved_config_path))
+    deepseek = raw_config["providers"]["deepseek"]
+    if deepseek["base_url"] == "https://api.deepseek.com" and "deepseek-v4-flash" not in deepseek["models"]:
+        if deepseek["default_model"] == "deepseek-v4-flash":
+            deepseek["default_model"] = "deepseek-flash"
+        if raw_config["default_model"] == "deepseek/deepseek-v4-flash":
+            raw_config["default_model"] = "deepseek/deepseek-flash"
     providers = _parse_providers(raw_config.get("providers"))
     default_model = _required_string(raw_config.get("default_model"), "default_model")
     default_provider_id, default_model_id = split_model_ref(default_model)

@@ -88,6 +88,8 @@ class RenameSessionCommand(AgentCommand):
 class StartTurnCommand(AgentCommand):
     user_input: str = ""
     expected_mode_id: str | None = None
+    expected_model_ref: str | None = None
+    expected_reasoning_effort: str | None = None
     skills: tuple[str, ...] = ()
     retry: bool = False
     approved_plan_id: str | None = None
@@ -110,6 +112,7 @@ class ResolveApprovalCommand(AgentCommand):
 @dataclass(frozen=True, kw_only=True)
 class SwitchModelCommand(AgentCommand):
     model_ref: str
+    reasoning_effort: str | None = None
     command_type: ClassVar[CommandType] = CommandType.SWITCH_MODEL
 
 
@@ -351,6 +354,7 @@ class TurnInterruptedEvent(AgentEvent):
 class ModelChangedEvent(AgentEvent):
     provider_id: str
     model_id: str
+    reasoning_effort: str | None = None
     event_type: ClassVar[EventType] = EventType.MODEL_CHANGED
 
 

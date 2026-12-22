@@ -82,7 +82,7 @@ EXECUTE_APPROVED_PLAN_PROMPT = (
     "Re-check the current workspace state, implement it, and validate the result."
 )
 
-ModelResolver = Callable[[str], ModelInvoker]
+ModelResolver = Callable[[str, str | None], ModelInvoker]
 ToolRegistryFactory = Callable[[CollaborationMode], ToolRegistry]
 SessionSaver = Callable[[SessionState], None]
 
@@ -94,6 +94,8 @@ class ServiceSessionView:
     workspace: str
     provider_id: str
     model_id: str
+    reasoning_effort: str | None
+    last_model_response: dict[str, str | None] | None
     mode_id: str
     permission_profile_id: str
     sandbox_mode: str
@@ -255,6 +257,11 @@ class AgentService:
             # Validate under operation_lock so a concurrent mode.switch cannot slip in.
             if command.expected_mode_id is not None and command.expected_mode_id != runtime.loop.mode.mode_id:
                 raise RuntimeError("会话模式已变化，请确认当前模式后重新发送")
+            profile = runtime.loop.model.profile
+            model_changed = command.expected_model_ref not in (None, f"{profile.provider_id}/{profile.model_id}")
+            if model_changed or (command.expected_reasoning_effort is not None
+                                 and command.expected_reasoning_effort != profile.reasoning_effort):
+                raise RuntimeError("模型或推理强度已变化，请确认后重新发送")
             self._start_turn(
                 handle,
                 StartTurn(
@@ -278,7 +285,7 @@ class AgentService:
             )
             return
         if isinstance(command, SwitchModelCommand):
-            self._switch_model(handle, command.model_ref)
+            self._switch_model(handle, command.model_ref, command.reasoning_effort)
             return
         if isinstance(command, SwitchModeCommand):
             self._switch_mode(handle, command.mode_id)
@@ -476,6 +483,8 @@ class AgentService:
             workspace=state.workspace,
             provider_id=runtime.loop.model.profile.provider_id,
             model_id=runtime.loop.model.profile.model_id,
+            reasoning_effort=state.reasoning_effort,
+            last_model_response=state.last_model_response,
             mode_id=runtime.loop.mode.mode_id,
             permission_profile_id=state.permission_profile_id,
             sandbox_mode=state.sandbox_mode,
@@ -639,14 +648,13 @@ class AgentService:
             handle.projection.apply(event)
         self._event_broker.publish(event)
 
-    def _switch_model(self, handle: _SessionHandle, model_ref: str) -> None:
+    def _switch_model(self, handle: _SessionHandle, model_ref: str, effort: str | None) -> None:
         if self._model_resolver is None:
             raise RuntimeError("agent service has no model resolver")
-        model = self._model_resolver(model_ref)
+        model = self._model_resolver(model_ref, effort)
         handle.runtime.switch_model(model)
         state = handle.runtime.session
-        state.provider_id = model.profile.provider_id
-        state.model_id = model.profile.model_id
+        state.select_model(model.profile)
         self._save_session(state)
         self._publish(
             handle,
@@ -655,6 +663,7 @@ class AgentService:
             turn_id=None,
             provider_id=model.profile.provider_id,
             model_id=model.profile.model_id,
+            reasoning_effort=model.profile.reasoning_effort,
         )
 
     def _rename_session(self, handle: _SessionHandle, title: str) -> None:

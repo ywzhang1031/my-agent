@@ -1,5 +1,5 @@
 {
-  "default_model": "deepseek/deepseek-v4-flash",
+  "default_model": "deepseek/deepseek-flash",
   "skills": {
     "discover_parents": true,
     "discover_personal": true,
@@ -9,19 +9,19 @@
     "deepseek": {
       "base_url": "https://api.deepseek.com",
       "api_key_env": "DEEPSEEK_API_KEY",
-      "default_model": "deepseek-v4-flash",
+      "default_model": "deepseek-flash",
       "options": {
         "thinking": "enabled"
       },
       "models": {
-        "deepseek-v4-flash": {
-          "description": "DeepSeek V4 Flash",
-          "context_window_tokens": 1000000,
+        "deepseek-flash": {
+          "description": "DeepSeek V4.1 Flash",
+          "context_window_tokens": 1048576,
           "max_output_tokens": 64000
         },
         "deepseek-v4-pro": {
           "description": "DeepSeek V4 Pro",
-          "context_window_tokens": 1000000,
+          "context_window_tokens": 1048576,
           "max_output_tokens": 64000
         }
       }

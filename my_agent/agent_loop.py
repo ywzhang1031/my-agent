@@ -379,6 +379,7 @@ class AgentLoop:
                         "step": step,
                         "provider_id": self.model.profile.provider_id,
                         "model_id": self.model.profile.model_id,
+                        "reasoning_effort": self.model.profile.reasoning_effort,
                         "messages": len(snapshot.messages),
                         "tools": self.tools.names(),
                         "mode_id": self.mode.mode_id,
@@ -446,10 +447,14 @@ class AgentLoop:
                 if reply.usage is not None
                 else None
             )
-            response_metadata = {
+            state.last_model_response = {
                 "provider_id": reply.metadata.provider_id,
                 "model_id": reply.metadata.model_id,
                 "response_model_id": reply.metadata.response_model_id,
+                "reasoning_effort": self.model.profile.reasoning_effort,
+            }
+            response_metadata = {
+                **state.last_model_response,
                 "response_id": reply.metadata.response_id,
                 "request_id": reply.metadata.request_id,
                 "native": reply.metadata.native,

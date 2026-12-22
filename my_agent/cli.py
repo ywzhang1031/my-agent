@@ -11,6 +11,7 @@ from queue import Empty
 from .agent_loop import AgentLoop
 from .app_server import AppServer
 from .config import RuntimeConfig, load_runtime_config, save_provider_credential
+from .model_catalog import ModelCatalog
 from .control import ApprovalDecision, ApprovalGrant
 from .database import StorageError
 from .event_store import EventStore
@@ -105,6 +106,7 @@ SLASH_COMMANDS = (
     SlashCommand("/skills", "Choose skills for the next turn; list sources and validation issues"),
     SlashCommand("/verification", "Show committed changes and validation evidence"),
     SlashCommand("/model", "Choose the model"),
+    SlashCommand("/effort", "Choose the current model's reasoning effort"),
     SlashCommand("/mode", "Choose Build, Plan or Ask mode"),
     SlashCommand("/permissions", "Choose the permission profile"),
     SlashCommand("/grants", "Review runtime permission grants"),
@@ -203,6 +205,8 @@ def main(argv: list[str] | None = None) -> int:
             _manage_memory(ProjectMemoryStore(store.database, workspace.root), args.action, args.value)
             return 0
         args.runtime_config = load_runtime_config(args.config, args.credentials)
+        args.model_catalog = ModelCatalog(args.runtime_config, base_url=args.base_url,
+                                          thinking=args.thinking, reasoning_effort=args.reasoning_effort)
         if args.command in {"ask", "chat", "resume"}:
             root = Path(args.sessions_dir) if args.sessions_dir else Path(args.workspace) / ".my-agent" / "sessions"
             lease = ServerInstanceLease.acquire(root, instance_id="cli", workspace=args.workspace)
@@ -313,7 +317,7 @@ def _add_provider_options(parser: argparse.ArgumentParser) -> None:
         "--reasoning-effort",
         choices=["none", "low", "medium", "high", "xhigh", "max"],
         default=None,
-        help="OpenAI reasoning effort. Uses provider config when omitted.",
+        help="Reasoning effort. DeepSeek: none, low, high, max. OpenAI also supports medium and xhigh.",
     )
     parser.add_argument(
         "--config",
@@ -415,7 +419,7 @@ def _build_app_server(args: argparse.Namespace) -> AppServer:
     store = _session_store(args, workspace)
     service = AgentService(
         tool_registry_factory=build_tool_registry,
-        model_resolver=lambda model_ref: _build_model(args, model_ref=model_ref),
+        model_resolver=lambda ref, effort: _build_model(args, model_ref=ref, effort=effort),
         save_session=store.save,
         after_turn=_export_session_artifacts,
         event_store=EventStore(store.root),
@@ -443,6 +447,7 @@ def _build_app_server(args: argparse.Namespace) -> AppServer:
             session_store=store,
             agent_service=service,
             runtime_factory=runtime_factory,
+            model_catalog=args.model_catalog,
             models=(
                 model
                 for model in args.runtime_config.models()
@@ -480,6 +485,7 @@ def _store_provider_credential(
     import os
 
     os.environ[provider.api_key_env] = api_key
+    args.model_catalog.credentials_changed(args.runtime_config, provider_id)
     return {"credentials_path": str(args.runtime_config.credentials_path)}
 
 
@@ -590,6 +596,8 @@ def _chat(args: argparse.Namespace, store: SessionStore, state: SessionState) ->
                     print(
                         f"session={state.session_id} workspace={state.workspace} "
                         f"model={view.provider_id}/{view.model_id} "
+                        f"effort={state.reasoning_effort or 'default'} "
+                        f"last_response_model={(state.last_model_response or {}).get('response_model_id') or 'unknown'} "
                         f"mode={view.mode_id} "
                         f"permissions={view.permission_profile_id} "
                         f"sandbox={view.sandbox_mode} "
@@ -598,40 +606,39 @@ def _chat(args: argparse.Namespace, store: SessionStore, state: SessionState) ->
                         f" goal={goal}"
                     )
                     continue
-                if user_input == "/model":
+                if user_input in {"/model", "/effort"}:
                     if state.pending_turn is not None:
                         print("pending turn exists; use /retry or /abort before switching model")
                         continue
                     current_model_ref = f"{view.provider_id}/{view.model_id}"
-                    entries = tuple(
-                        model
-                        for model in args.runtime_config.models()
-                        if model.provider_id in SUPPORTED_PROVIDER_IDS
-                    )
+                    if sys.stdin.isatty():
+                        args.model_catalog.refresh()
+                    entries = args.model_catalog.entries()
                     if not entries:
                         print(f"no selectable models for {view.provider_id}")
                         continue
                     if not editor.supports_interactive_selection:
-                        _print_model_catalog(
-                            args.runtime_config,
-                            current_model_ref,
-                        )
+                        _print_model_catalog(entries, current_model_ref)
                         print("interactive model selection requires a TTY")
                         continue
-                    requested_model = editor.select(
-                        "model> ",
-                        (
-                            SelectionOption(entry.ref, entry.description)
-                            for entry in entries
-                        ),
-                        current_value=(
-                            current_model_ref
-                        ),
-                    )
+                    effort = None
+                    if user_input == "/effort":
+                        entry = next(m for m in entries if m["ref"] == current_model_ref)
+                        effort = editor.select("effort> ", (SelectionOption(level, entry["description"])
+                                               for level in entry["effort_levels"]),
+                                               current_value=state.reasoning_effort)
+                        if effort is None or effort == state.reasoning_effort:
+                            continue
+                        requested_model = current_model_ref
+                    else:
+                        requested_model = editor.select(
+                            "model> ", (SelectionOption(m["ref"], _model_label(m)) for m in entries),
+                            current_value=current_model_ref,
+                        )
                     if requested_model is None:
                         print("model selection cancelled")
                         continue
-                    if requested_model == current_model_ref:
+                    if requested_model == current_model_ref and effort is None:
                         print(
                             f"already using {view.provider_id}/{view.model_id}"
                         )
@@ -640,6 +647,7 @@ def _chat(args: argparse.Namespace, store: SessionStore, state: SessionState) ->
                         SwitchModelCommand(
                             session_id=state.session_id,
                             model_ref=requested_model,
+                            reasoning_effort=effort,
                         )
                     )
                     changed = service.next_event(timeout=1)
@@ -649,7 +657,8 @@ def _chat(args: argparse.Namespace, store: SessionStore, state: SessionState) ->
                         )
                     args.provider = changed.provider_id
                     args.model = changed.model_id
-                    print(f"model: {changed.provider_id}/{changed.model_id}")
+                    args.session_effort = changed.reasoning_effort
+                    print(f"model: {changed.provider_id}/{changed.model_id} effort={changed.reasoning_effort}")
                     continue
                 if user_input == "/mode":
                     if state.pending_turn is not None:
@@ -1441,7 +1450,7 @@ def _build_agent_service(
     runtime = AgentRuntime(loop, state, interactive_approvals=interactive_approvals)
     service = AgentService(
         tool_registry_factory=build_tool_registry,
-        model_resolver=lambda model_ref: _build_model(args, model_ref=model_ref),
+        model_resolver=lambda ref, effort: _build_model(args, model_ref=ref, effort=effort),
         save_session=store.save,
         after_turn=_export_session_artifacts,
         event_store=EventStore(store.root),
@@ -1457,8 +1466,11 @@ def _build_model(
     provider_id: str | None = None,
     model_id: str | None = None,
     model_ref: str | None = None,
+    effort: str | None = None,
 ) -> ModelInvoker:
-    resolved = args.runtime_config.resolve_model(
+    catalog = getattr(args, "model_catalog", None)
+    config = catalog.config() if catalog else args.runtime_config
+    resolved = config.resolve_model(
         provider_id=provider_id if provider_id is not None else args.provider,
         model_id=model_id if model_id is not None else args.model,
         model_ref=model_ref,
@@ -1467,8 +1479,19 @@ def _build_model(
     options = dict(resolved.options)
     if selected_provider == "deepseek" and args.thinking is not None:
         options["thinking"] = args.thinking
-    if selected_provider == "openai" and args.reasoning_effort is not None:
+    if model_ref is None:
+        effort = effort or getattr(args, "session_effort", None)
+    if effort is not None:
+        options["reasoning_effort"] = effort
+        if selected_provider == "deepseek":
+            options["thinking"] = "disabled" if effort == "none" else "enabled"
+    elif args.reasoning_effort is not None:
         options["reasoning_effort"] = args.reasoning_effort
+    if catalog:
+        entry = next(m for m in catalog.entries() if m["ref"] == resolved.model.ref)
+        options.setdefault("reasoning_effort", entry["default_effort"])
+        if options["reasoning_effort"] not in entry["effort_levels"]:
+            raise ValueError(f"unsupported reasoning effort for {resolved.model.ref}")
     adapter = create_provider_adapter(
         ProviderConfig(
             provider_id=selected_provider,
@@ -1492,6 +1515,13 @@ def _build_model(
 
 
 def _restore_session_model(args: argparse.Namespace, state: SessionState) -> None:
+    if state.provider_id and state.model_id and hasattr(args, "model_catalog"):
+        args.model_catalog.restore(state.provider_id, state.model_id, state.model_limits)
+    explicit_override = any(value is not None for value in (
+        args.model, args.provider, args.reasoning_effort, args.thinking,
+    ))
+    if state.reasoning_effort and (state.model_id is None or not explicit_override):
+        args.session_effort = state.reasoning_effort
     if args.model is not None and "/" in args.model:
         return
     if args.provider is None and state.provider_id:
@@ -1513,8 +1543,7 @@ def _restore_session_mode(args: argparse.Namespace, state: SessionState) -> None
 
 
 def _sync_session_model(state: SessionState, loop: AgentLoop) -> None:
-    state.provider_id = loop.model.profile.provider_id
-    state.model_id = loop.model.profile.model_id
+    state.select_model(loop.model.profile)
 
 
 def _sync_session_mode(state: SessionState, loop: AgentLoop) -> None:
@@ -1548,14 +1577,17 @@ def _sync_session_sandbox(state: SessionState, loop: AgentLoop) -> None:
     state.sandbox_mode = loop.sandbox_policy.mode
 
 
-def _print_model_catalog(config: RuntimeConfig, current_model_ref: str) -> None:
+def _model_label(entry: dict) -> str:
+    levels = "/".join(entry["effort_levels"])
+    return f'{entry["description"]} · {entry["context_window_tokens"]:,} ctx · {levels} · {entry["discovery"]["status"]}'
+
+
+def _print_model_catalog(entries: list[dict], current_model_ref: str) -> None:
     print(f"Current model: {current_model_ref}")
     print("Available models")
-    for model in config.models():
-        if model.provider_id not in SUPPORTED_PROVIDER_IDS:
-            continue
-        marker = "*" if model.ref == current_model_ref else " "
-        print(f"  {marker} {model.ref:<32}{model.description}")
+    for model in entries:
+        marker = "*" if model["ref"] == current_model_ref else " "
+        print(f'  {marker} {model["ref"]:<32}{_model_label(model)}')
 
 
 def _print_mode_catalog(current_mode_id: str) -> None:

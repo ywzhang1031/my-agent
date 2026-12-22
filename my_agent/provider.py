@@ -94,6 +94,7 @@ class ModelProfile:
     context_window_tokens: int
     max_output_tokens: int
     capabilities: ProviderCapabilities = field(default_factory=ProviderCapabilities)
+    reasoning_effort: str | None = None
 
     def __post_init__(self) -> None:
         if self.context_window_tokens <= 0 or self.max_output_tokens <= 0:

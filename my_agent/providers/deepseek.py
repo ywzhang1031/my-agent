@@ -49,21 +49,27 @@ class DeepSeekAdapter:
         model: str | None = None,
         base_url: str | None = None,
         thinking: str | None = None,
+        reasoning_effort: str | None = None,
         context_window_tokens: int | None = None,
         max_output_tokens: int | None = None,
     ) -> None:
         self.api_key = api_key
-        model_id = model or "deepseek-v4-flash"
+        model_id = model or "deepseek-flash"
         self.base_url = (base_url or "https://api.deepseek.com").rstrip("/")
         self.thinking = thinking or "enabled"
         if self.thinking not in {"enabled", "disabled"}:
             raise ValueError("DeepSeek thinking must be 'enabled' or 'disabled'")
+        if reasoning_effort not in {None, "none", "low", "high", "max"}:
+            raise ValueError("unsupported DeepSeek reasoning effort")
+        if reasoning_effort == "none":
+            self.thinking = "disabled"
         self.profile = ModelProfile(
             provider_id="deepseek",
             model_id=model_id,
-            context_window_tokens=context_window_tokens or 1_000_000,
+            context_window_tokens=context_window_tokens or 1_048_576,
             max_output_tokens=max_output_tokens or 64_000,
             capabilities=ProviderCapabilities(reasoning=True),
+            reasoning_effort="none" if self.thinking == "disabled" else reasoning_effort or "high",
         )
 
     def stream_once(
@@ -179,6 +185,8 @@ class DeepSeekAdapter:
             "thinking": {"type": self.thinking},
             "max_tokens": min(request.max_output_tokens or self.profile.max_output_tokens, self.profile.max_output_tokens),
         }
+        if self.thinking == "enabled":
+            payload["reasoning_effort"] = self.profile.reasoning_effort
         if request.tools:
             payload["tools"] = [self._convert_tool(tool) for tool in request.tools]
             payload["tool_choice"] = "auto"

@@ -167,11 +167,13 @@ class MyAgentTests(unittest.TestCase):
                 Path(tmpdir, "credentials.json"),
             )
 
-        self.assertEqual(config.default_model, "deepseek/deepseek-v4-flash")
+        self.assertEqual(config.default_model, "deepseek/deepseek-flash")
+        self.assertEqual(config.resolve_model(model_ref="deepseek/deepseek-v4-flash").model.ref,
+                         config.default_model)
         self.assertEqual(
             [model.ref for model in config.models()],
             [
-                "deepseek/deepseek-v4-flash",
+                "deepseek/deepseek-flash",
                 "deepseek/deepseek-v4-pro",
                 "openai/gpt-5.6",
             ],
@@ -2191,7 +2193,7 @@ class MyAgentTests(unittest.TestCase):
                 supports_interactive_selection = True
 
                 def __init__(self):
-                    self.inputs = iter(["/model", "/summary", "/exit"])
+                    self.inputs = iter(["/model", "/effort", "/summary", "/exit"])
                     self.selections = []
 
                 def __enter__(self):
@@ -2205,11 +2207,12 @@ class MyAgentTests(unittest.TestCase):
 
                 def select(self, prompt, options, *, current_value=None):
                     self.selections.append((prompt, tuple(options), current_value))
-                    return "openai/gpt-5.6"
+                    return "low" if prompt == "effort> " else "openai/gpt-5.6"
 
             editor = FakeLineEditor()
             output = io.StringIO()
-            with patch("my_agent.cli.LineEditor", return_value=editor), redirect_stdout(output):
+            with (patch("my_agent.cli.LineEditor", return_value=editor),
+                  patch("my_agent.cli.ModelCatalog.refresh"), redirect_stdout(output)):
                 return_code = main(
                     [
                         "chat",
@@ -2227,15 +2230,18 @@ class MyAgentTests(unittest.TestCase):
             self.assertEqual(return_code, 0)
             self.assertIn("model: openai/gpt-5.6", output.getvalue())
             self.assertIn("model=openai/gpt-5.6", output.getvalue())
+            self.assertEqual(editor.selections[1][0], "effort> ")
+            self.assertEqual(editor.selections[1][2], "medium")
+            self.assertIn("effort=low", output.getvalue())
             self.assertEqual(editor.selections[0][0], "model> ")
             self.assertEqual(
                 editor.selections[0][2],
-                "deepseek/deepseek-v4-flash",
+                "deepseek/deepseek-flash",
             )
             self.assertEqual(
                 [option.value for option in editor.selections[0][1]],
                 [
-                    "deepseek/deepseek-v4-flash",
+                    "deepseek/deepseek-flash",
                     "deepseek/deepseek-v4-pro",
                     "openai/gpt-5.6",
                 ],
@@ -2244,6 +2250,7 @@ class MyAgentTests(unittest.TestCase):
             state = SessionStore(sessions_dir).load(session_id)
             self.assertEqual(state.provider_id, "openai")
             self.assertEqual(state.model_id, "gpt-5.6")
+            self.assertEqual(state.reasoning_effort, "low")
 
             resumed = subprocess.run(
                 [

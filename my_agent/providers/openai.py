@@ -80,6 +80,7 @@ class OpenAIAdapter:
             context_window_tokens=context_window_tokens or 1_050_000,
             max_output_tokens=max_output_tokens or 128_000,
             capabilities=ProviderCapabilities(reasoning=True),
+            reasoning_effort=self.reasoning_effort,
         )
 
     def stream_once(
@@ -121,7 +122,9 @@ class OpenAIAdapter:
         if request.tools:
             payload["tools"] = [self._convert_tool(tool) for tool in request.tools]
             payload["tool_choice"] = "auto"
-        if self.reasoning_effort != "none":
+        if self.reasoning_effort == "none":
+            payload["reasoning"] = {"effort": "none"}
+        else:
             payload["reasoning"] = {
                 "effort": self.reasoning_effort,
                 "summary": self.reasoning_summary,

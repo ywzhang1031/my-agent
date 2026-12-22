@@ -7,6 +7,7 @@ from typing import Any, Callable, Iterable, Mapping
 from uuid import uuid4
 
 from .config import ConfiguredModel
+from .model_catalog import ModelCatalog
 from .control import ApprovalDecision
 from .modes import ASK_MODE, CollaborationMode
 from .permissions import PERMISSION_PROFILES, get_permission_profile
@@ -73,6 +74,7 @@ class AppServer:
         runtime_factory: RuntimeFactory,
         models: Iterable[ConfiguredModel],
         modes: Iterable[CollaborationMode],
+        model_catalog: ModelCatalog | None = None,
         credentials_path: str | Path | None = None,
         credential_setter: CredentialSetter | None = None,
         skill_settings: SkillSettings | None = None,
@@ -84,6 +86,7 @@ class AppServer:
         self.agent_service = agent_service
         self._runtime_factory = runtime_factory
         self._models = tuple(models)
+        self._catalog = model_catalog
         self._modes = tuple(modes)
         self._credentials_path = (
             Path(credentials_path).expanduser().resolve()
@@ -267,13 +270,15 @@ class AppServer:
             raise ValueError("missing side chat anchor")
         return {"through": parent.fork_boundary(anchor), "end_offset": anchor.start + anchor.length,
                 "quote": anchor.quote(parent.messages), "mode_id": ASK_MODE.mode_id,
-                "provider_id": parent.provider_id, "model_id": parent.model_id}
+                "provider_id": parent.provider_id, "model_id": parent.model_id,
+                "reasoning_effort": parent.reasoning_effort}
 
     def _create_session(self, params: dict[str, Any]) -> dict[str, Any]:
         self._check_params(
             params,
             optional={
                 "model_ref",
+                "reasoning_effort",
                 "mode_id",
                 "permission_profile_id",
                 "sandbox_mode",
@@ -285,13 +290,15 @@ class AppServer:
         if title is not None:
             title = normalize_session_title(title)
         model_ref = self._optional_string(params, "model_ref")
+        effort = self._optional_string(params, "reasoning_effort")
         mode_id = self._optional_string(params, "mode_id")
         permission_profile_id = self._optional_string(
             params,
             "permission_profile_id",
         )
         sandbox_mode = self._optional_string(params, "sandbox_mode")
-        if model_ref is not None and model_ref not in {model.ref for model in self._models}:
+        models = {m["ref"]: m for m in self._model_entries()}
+        if model_ref is not None and model_ref not in models:
             raise ValueError(f"unknown model: {model_ref}")
         if mode_id is not None and mode_id not in {mode.mode_id for mode in self._modes}:
             raise ValueError(f"unknown collaboration mode: {mode_id}")
@@ -313,9 +320,13 @@ class AppServer:
                 if "through" not in params:
                     raise ValueError("missing fork boundary")
                 parent_ref = f"{parent.provider_id}/{parent.model_id}"
-                if model_ref is None and any(model.ref == parent_ref for model in self._models):
+                if model_ref is None and parent_ref in models:
                     model_ref = parent_ref
+                    effort = effort or parent.reasoning_effort
+            if effort and effort not in models.get(model_ref, {}).get("effort_levels", ()):
+                raise ValueError("unsupported reasoning effort for selected model")
             state = self.session_store.create(self.workspace, parent=parent, through=params.get("through", 0), anchor=anchor)
+            state.reasoning_effort = effort
             if title is not None:
                 state.title = title
             if permission_profile_id is not None:
@@ -436,21 +447,19 @@ class AppServer:
             )
         )
 
+    def _model_entries(self) -> list[dict]:
+        if self._catalog:
+            return self._catalog.entries()
+        return [{**asdict(model), "ref": model.ref} for model in self._models]
+
     def _list_models(self, params: dict[str, Any]) -> dict[str, Any]:
-        self._check_params(params)
-        result: dict[str, Any] = {
-            "models": [
-                {
-                    "ref": model.ref,
-                    "provider_id": model.provider_id,
-                    "model_id": model.model_id,
-                    "description": model.description,
-                    "context_window_tokens": model.context_window_tokens,
-                    "max_output_tokens": model.max_output_tokens,
-                }
-                for model in self._models
-            ]
-        }
+        self._check_params(params, optional={"refresh"})
+        refresh = self._optional_string(params, "refresh")
+        if refresh not in (None, "due", "force"):
+            raise ValueError("refresh must be due or force")
+        if refresh and self._catalog:
+            self._catalog.refresh(force=refresh == "force")
+        result = {"models": self._model_entries(), "discovery_enabled": self._catalog is not None}
         if self._credentials_path is not None:
             result["credentials_path"] = str(self._credentials_path)
         return result
@@ -591,11 +600,14 @@ class AppServer:
         return {"status": self.agent_service.cancel_compaction(session_id, operation_id)}
 
     def _start_turn(self, params: dict[str, Any]) -> dict[str, Any]:
-        self._check_params(params, required={"session_id", "user_input"}, optional={"skills", "expected_mode_id"})
+        self._check_params(params, required={"session_id", "user_input"},
+                           optional={"skills", "expected_mode_id", "expected_model_ref", "expected_reasoning_effort"})
         command = StartTurnCommand(
             session_id=self._required_string(params, "session_id"),
             user_input=self._required_string(params, "user_input"),
             expected_mode_id=self._optional_string(params, "expected_mode_id"),
+            expected_model_ref=self._optional_string(params, "expected_model_ref"),
+            expected_reasoning_effort=self._optional_string(params, "expected_reasoning_effort"),
             skills=validate_skill_names(params.get("skills", [])),
         )
         return self._dispatch_command(command)
@@ -627,10 +639,11 @@ class AppServer:
         return self._dispatch_command(command)
 
     def _switch_model(self, params: dict[str, Any]) -> dict[str, Any]:
-        self._check_params(params, required={"session_id", "model_ref"})
+        self._check_params(params, required={"session_id", "model_ref"}, optional={"reasoning_effort"})
         command = SwitchModelCommand(
             session_id=self._required_string(params, "session_id"),
             model_ref=self._required_string(params, "model_ref"),
+            reasoning_effort=self._optional_string(params, "reasoning_effort"),
         )
         return self._dispatch_command(command)
 
@@ -829,6 +842,8 @@ class AppServer:
             "last_output_tokens": state.last_output_tokens,
             "provider_id": state.provider_id,
             "model_id": state.model_id,
+            "reasoning_effort": state.reasoning_effort,
+            "last_model_response": state.last_model_response,
             "mode_id": state.mode_id,
             "permission_profile_id": state.permission_profile_id,
             "sandbox_mode": state.sandbox_mode,
