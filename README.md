@@ -156,7 +156,7 @@ DEEPSEEK_API_KEY=... .venv/bin/python cli.py ui --workspace . --open-browser
 - Plan mode 计划正文、执行或修改操作
 - 当前 Goal 的目标、步骤和状态，以及 idle 时的显式清除操作
 - 主聊、侧聊都可在输入框右下角分别切换模型和推理强度。点击模型名可刷新目录、查看最近响应；只有支持调节强度的模型才显示档位菜单。上下键浏览，Enter 选择，Esc 收起。
-- Build、Plan、Ask 模式切换；权限和 sandbox 使用紧凑、可键盘导航的弹出菜单
+- 主聊、侧聊都可在输入框切换 Build、Plan、Ask 和权限策略，窄屏时自动分行。模式决定可用工具，权限决定哪些操作要审批；即使选「可信」，Ask 和 Plan 仍然只读。命令沙箱单独通过顶部菜单或 `/sandbox` 设置。
 - `supervised` / `accept_edits` / `trusted` 权限策略切换
 - 分类 context 使用量、pending turn 的 retry/abort 和运行中 turn 的 interrupt
 - 在输入框键入 `/` 打开本地命令列表，输入 `/co` 可筛选。用上下键选中、Tab 补全、Enter 确认，也可直接点选。选中 `/compact` 只填入命令，可继续写重点；再次按 Enter 或点发送才请求压缩。

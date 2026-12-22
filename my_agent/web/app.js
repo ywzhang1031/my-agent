@@ -822,10 +822,22 @@ function renderCommandMenu() {
   selectCommandOption(options[0]);
 }
 
+const modeDescriptions = {
+  build: "按权限策略编辑文件、执行受控命令",
+  plan: "只读探索，生成可审批的计划",
+  ask: "只读问答，不编辑文件或执行命令",
+};
+
 const permissionLabels = {
   supervised: "监督",
   accept_edits: "自动编辑",
   trusted: "可信",
+};
+
+const permissionDescriptions = {
+  supervised: "编辑文件和运行命令默认需审批",
+  accept_edits: "自动编辑文件，运行命令默认需审批",
+  trusted: "自动编辑文件并运行符合安全策略的命令",
 };
 
 const sandboxLabels = {
@@ -1195,7 +1207,9 @@ async function refreshModels(force = false) {
 }
 
 function modeChoices() {
-  const choices = state.modes.map(m => ({ value: m.mode_id, label: m.mode_id, description: m.description }));
+  const choices = state.modes.map(m => ({
+    value: m.mode_id, label: m.mode_id, description: modeDescriptions[m.mode_id] || m.description,
+  }));
   if (sideClient) {
     const order = ["ask", "plan", "build"];
     choices.sort((a, b) => order.indexOf(a.value) - order.indexOf(b.value));
@@ -1205,7 +1219,8 @@ function modeChoices() {
 
 function permissionChoices() {
   return state.permissionProfiles.map(p => ({
-    value: p.profile_id, label: permissionLabels[p.profile_id] || p.profile_id, description: p.description,
+    value: p.profile_id, label: permissionLabels[p.profile_id] || p.profile_id,
+    description: permissionDescriptions[p.profile_id] || p.description,
   }));
 }
 
@@ -1223,9 +1238,10 @@ function fillChoices(menu, options, onSelect) {
 
 async function selectForComposer(select, value) {
   const session = state.selectedSession;
+  const control = document.activeElement;
   await select(value);
   const active = document.activeElement;
-  if (session === state.selectedSession && (active === document.body || active?.closest(".composer-toolbar [hidden]"))) {
+  if (session === state.selectedSession && (active === document.body || active === control)) {
     elements.promptInput.focus({preventScroll: true});
   }
 }
@@ -1245,7 +1261,6 @@ function renderModelCatalog() {
 }
 
 function renderModeCatalog() {
-  if (sideClient) elements.composer.prepend(elements.modeSelector);
   const fragment = document.createDocumentFragment();
   for (const mode of modeChoices()) {
     const button = document.createElement("button");
@@ -1255,14 +1270,14 @@ function renderModeCatalog() {
     button.title = mode.description || mode.label;
     button.dataset.modeId = mode.value;
     button.setAttribute("aria-pressed", "false");
-    button.addEventListener("click", () => switchMode(mode.value));
+    button.addEventListener("click", () => selectForComposer(switchMode, mode.value));
     fragment.append(button);
   }
   elements.modeSelector.replaceChildren(fragment);
 }
 
 function renderPermissionCatalog() {
-  fillChoices(elements.permissionMenu, permissionChoices(), switchPermissionProfile);
+  fillChoices(elements.permissionMenu, permissionChoices(), value => selectForComposer(switchPermissionProfile, value));
   if (!elements.permissionMenuTrigger.dataset.value && state.permissionProfiles[0]) {
     const profile = state.permissionProfiles[0];
     setChoiceMenuValue(
@@ -2837,11 +2852,15 @@ async function switchPermissionProfile(profileID) {
     return;
   }
   if (!sessionID || profileID === state.selectedSession.permission_profile_id) return;
+  state.sending = true;
+  updateControls();
   try {
     await rpc("permission.switch", { session_id: sessionID, profile_id: profileID });
   } catch (error) {
-    updateControls();
     showToast(`权限切换失败：${error.message}`);
+  } finally {
+    state.sending = false;
+    updateControls();
   }
 }
 

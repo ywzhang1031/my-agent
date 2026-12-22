@@ -37,7 +37,6 @@
             <span id="connection-status" class="connection-status" data-state="connecting">连接中</span>
           </div>
           <div class="topbar-controls">
-            <div class="mode-selector" id="mode-selector" role="group" aria-label="协作模式"></div>
             <div class="choice-menu sandbox-menu">
               <button
                 class="choice-menu-trigger"
@@ -53,22 +52,6 @@
                 <span class="choice-menu-chevron" aria-hidden="true">⌄</span>
               </button>
               <div class="choice-menu-popover" id="sandbox-menu" role="listbox" aria-label="选择命令沙箱" hidden></div>
-            </div>
-            <div class="choice-menu permission-menu">
-              <button
-                class="choice-menu-trigger"
-                id="permission-menu-trigger"
-                type="button"
-                aria-haspopup="listbox"
-                aria-expanded="false"
-                aria-controls="permission-menu"
-                disabled
-              >
-                <span class="choice-menu-kicker">权限</span>
-                <span class="choice-menu-value" id="permission-menu-value">未选择</span>
-                <span class="choice-menu-chevron" aria-hidden="true">⌄</span>
-              </button>
-              <div class="choice-menu-popover" id="permission-menu" role="listbox" aria-label="选择权限策略" hidden></div>
             </div>
             <button class="icon-button inspector-toggle" id="inspector-toggle" type="button" title="上下文与活动" aria-label="上下文与活动">ⓘ</button>
             <button class="icon-button" id="side-toggle" type="button" title="打开侧聊" aria-label="打开侧聊" aria-expanded="false" aria-controls="side-panel" disabled>◫</button>
@@ -156,6 +139,19 @@
           <textarea id="prompt-input" rows="1" placeholder="输入任务，或 / 选择命令" aria-label="输入任务"
             aria-autocomplete="list" aria-controls="command-menu" disabled></textarea>
           <div class="composer-toolbar">
+            <div class="composer-policy">
+              <div class="mode-selector" id="mode-selector" role="group" aria-label="协作模式"></div>
+              <div class="choice-menu permission-menu">
+                <button class="choice-menu-trigger" id="permission-menu-trigger" type="button" title="选择权限策略"
+                  aria-haspopup="listbox" aria-expanded="false" aria-controls="permission-menu" disabled>
+                  <span class="sr-only">权限策略：</span>
+                  <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>
+                  <span class="choice-menu-value" id="permission-menu-value">未选择</span>
+                  <svg aria-hidden="true" viewBox="0 0 24 24" class="picker-chevron"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+                <div class="choice-menu-popover" id="permission-menu" role="listbox" aria-label="选择权限策略" hidden></div>
+              </div>
+            </div>
             <div class="choice-menu model-menu">
               <button class="choice-menu-trigger" id="model-menu-trigger" type="button"
                 aria-haspopup="dialog" aria-expanded="false" aria-controls="model-menu" disabled>
@@ -349,7 +345,7 @@
     ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
     OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-    The MIT License (MIT) for ArrowUp, ChevronDown and Square
+    The MIT License (MIT) for ArrowUp, ChevronDown, Shield and Square
 
     Copyright (c) 2013-present Cole Bemis
 

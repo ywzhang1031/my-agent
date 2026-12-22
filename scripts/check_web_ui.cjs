@@ -653,6 +653,7 @@ async function checkSideManagement(page, parentID, sideID, out) {
     await side.locator('#send-prompt').click();
     await side.locator('#stop-turn').waitFor();
     assert(await side.locator('#model-menu-trigger').isDisabled());
+    assert(await side.locator('#composer #permission-menu-trigger').isDisabled());
     assert(await side.locator('#send-prompt').isHidden());
     const fork = requests.slice(beforeSide).find(r => r.method === 'session.create').params;
     assert.equal(fork.mode_id, 'ask');
